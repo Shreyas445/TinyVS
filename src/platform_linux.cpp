@@ -680,6 +680,18 @@ bool Platform::createDirectories(const std::string& path) {
     return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
 }
 
+bool Platform::removeDirectoryRecursive(const std::string& path) {
+    if (path.empty() || !fileExists(path)) return true;
+    if (!isDirectory(path)) return unlink(path.c_str()) == 0;
+    std::vector<DirEntry> entries;
+    if (listDirectory(path, entries)) {
+        for (const DirEntry& e : entries) {
+            removeDirectoryRecursive(joinPath(path, e.name));
+        }
+    }
+    return rmdir(path.c_str()) == 0;
+}
+
 uint64_t Platform::getFileSize(const std::string& path) {
     struct stat st = {};
     return stat(path.c_str(), &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
@@ -690,6 +702,42 @@ std::string Platform::getAppConfigDir() {
     std::string dir = joinPath(home ? home : ".", ".config/tinyvs");
     createDirectories(dir);
     return dir;
+}
+
+std::string Platform::getUserHomeDir() {
+    const char* home = std::getenv("HOME");
+    return home ? std::string(home) : ".";
+}
+
+std::string Platform::findExecutableInPath(const std::string& exeName) {
+    if (exeName.empty()) return "";
+    if (exeName.find('/') != std::string::npos) {
+        return access(exeName.c_str(), X_OK) == 0 ? exeName : "";
+    }
+    std::vector<std::string> dirs;
+    const char* pathEnv = std::getenv("PATH");
+    if (pathEnv) {
+        std::string p(pathEnv);
+        size_t s = 0;
+        while (s <= p.size()) {
+            size_t c = p.find(':', s);
+            std::string d = (c == std::string::npos) ? p.substr(s) : p.substr(s, c - s);
+            if (!d.empty()) dirs.push_back(d);
+            if (c == std::string::npos) break;
+            s = c + 1;
+        }
+    }
+    std::string home = getUserHomeDir();
+    dirs.push_back(joinPath(home, ".local/bin"));
+    dirs.push_back(joinPath(home, ".npm-global/bin"));
+    dirs.push_back(joinPath(home, ".cargo/bin"));
+    dirs.push_back("/usr/local/bin");
+
+    for (const std::string& d : dirs) {
+        std::string cand = joinPath(d, exeName);
+        if (access(cand.c_str(), X_OK) == 0 && !isDirectory(cand)) return cand;
+    }
+    return "";
 }
 
 std::string Platform::absolutePath(const std::string& path) {
@@ -714,8 +762,28 @@ std::string Platform::getExecutableDir() {
 }
 
 void Platform::openExternalUrl(const std::string& url) {
-    std::string cmd = "xdg-open \"" + url + "\" >/dev/null 2>&1 &";
-    if (std::system(cmd.c_str()) != 0) {}
+    if (url.empty() || url.size() > 2048) return;
+    for (unsigned char c : url) {
+        if (c < 0x20 || c == 0x7F) return;
+    }
+    bool allowed = false;
+    if (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0) {
+        allowed = true;
+    } else if (isDirectory(url)) {
+        allowed = true;
+    } else if (fileExists(url)) {
+        std::string ext = getExtensionLower(url);
+        if (ext == "html" || ext == "htm") allowed = true;
+    }
+    if (!allowed) return;
+
+    // Use posix_spawnp directly (NEVER std::system) to eliminate shell command injection!
+    pid_t child = -1;
+    char exe[] = "xdg-open";
+    std::vector<char> argBuf(url.begin(), url.end());
+    argBuf.push_back('\0');
+    char* argv[] = {exe, argBuf.data(), nullptr};
+    posix_spawnp(&child, exe, nullptr, nullptr, argv, environ);
 }
 
 uint64_t Platform::monotonicMillis() {
@@ -740,33 +808,49 @@ void Platform::setBackgroundThreadPriority() {
 bool Platform::loadImageFile(const std::string& path, DecodedImage& outImg) {
     outImg = DecodedImage{};
     outImg.fileBytes = getFileSize(path);
-    // Built-in uncompressed 24/32-bit BMP reader on Linux/Raspberry Pi
+    if (outImg.fileBytes < 54 || outImg.fileBytes > 64ULL * 1024ULL * 1024ULL) return false;
+    // Built-in uncompressed 24/32-bit BMP reader on Linux/Raspberry Pi (bounds & overflow hardened)
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
     uint8_t hdr[54] = {};
     f.read(reinterpret_cast<char*>(hdr), 54);
     if (f.gcount() < 54 || hdr[0] != 'B' || hdr[1] != 'M') return false;
-    uint32_t dataOff = *reinterpret_cast<uint32_t*>(&hdr[10]);
-    int32_t w = *reinterpret_cast<int32_t*>(&hdr[18]);
-    int32_t h = *reinterpret_cast<int32_t*>(&hdr[22]);
-    uint16_t bpp = *reinterpret_cast<uint16_t*>(&hdr[28]);
-    if (w <= 0 || std::abs(h) <= 0 || (bpp != 24 && bpp != 32)) return false;
-    int absH = std::abs(h);
+    uint32_t dataOff = 0;
+    int32_t w = 0, h = 0;
+    uint16_t bpp = 0;
+    std::memcpy(&dataOff, &hdr[10], sizeof(dataOff));
+    std::memcpy(&w, &hdr[18], sizeof(w));
+    std::memcpy(&h, &hdr[22], sizeof(h));
+    std::memcpy(&bpp, &hdr[28], sizeof(bpp));
+    if (w <= 0 || w > 8192 || h == 0 || h == INT32_MIN) return false;
+    int64_t absH64 = (h < 0) ? -static_cast<int64_t>(h) : static_cast<int64_t>(h);
+    if (absH64 <= 0 || absH64 > 8192 || (bpp != 24 && bpp != 32)) return false;
+    if (static_cast<uint64_t>(dataOff) >= outImg.fileBytes) return false;
+
+    int absH = static_cast<int>(absH64);
+    int bytesPerPx = bpp / 8;
+    uint64_t rowStride64 = ((static_cast<uint64_t>(w) * static_cast<uint64_t>(bytesPerPx) + 3ULL) / 4ULL) * 4ULL;
+    if (rowStride64 > 65536ULL || static_cast<uint64_t>(dataOff) + rowStride64 * static_cast<uint64_t>(absH) > outImg.fileBytes) {
+        return false;
+    }
+
     outImg.width = w;
     outImg.height = absH;
-    outImg.pixelsBGRA.resize(static_cast<size_t>(w) * absH, 0xFF000000u);
-    f.seekg(dataOff);
-    int rowStride = ((w * (bpp / 8) + 3) / 4) * 4;
-    std::vector<uint8_t> row(static_cast<size_t>(rowStride));
+    outImg.pixelsBGRA.resize(static_cast<size_t>(w) * static_cast<size_t>(absH), 0xFF000000u);
+    f.seekg(static_cast<std::streamoff>(dataOff));
+    size_t rowStride = static_cast<size_t>(rowStride64);
+    std::vector<uint8_t> row(rowStride);
     for (int y = 0; y < absH; ++y) {
-        f.read(reinterpret_cast<char*>(row.data()), rowStride);
+        f.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(rowStride));
+        if (static_cast<size_t>(f.gcount()) < rowStride) return false;
         int dstY = (h > 0) ? (absH - 1 - y) : y;
         for (int x = 0; x < w; ++x) {
-            uint8_t b = row[x * (bpp / 8) + 0];
-            uint8_t g = row[x * (bpp / 8) + 1];
-            uint8_t r = row[x * (bpp / 8) + 2];
-            uint8_t a = (bpp == 32) ? row[x * 4 + 3] : 255;
-            outImg.pixelsBGRA[static_cast<size_t>(dstY) * w + x] =
+            size_t pxOff = static_cast<size_t>(x) * static_cast<size_t>(bytesPerPx);
+            uint8_t b = row[pxOff + 0];
+            uint8_t g = row[pxOff + 1];
+            uint8_t r = row[pxOff + 2];
+            uint8_t a = (bpp == 32) ? row[pxOff + 3] : 255;
+            outImg.pixelsBGRA[static_cast<size_t>(dstY) * static_cast<size_t>(w) + static_cast<size_t>(x)] =
                 (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) |
                 (static_cast<uint32_t>(g) << 8) | b;
         }
@@ -875,6 +959,199 @@ bool Platform::httpsPostStream(
         return false;
     }
     return true;
+}
+
+bool Platform::httpsGetStream(
+    const std::string& url,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    const std::function<bool(const char* data, size_t len)>& onChunk,
+    std::string& outError
+) {
+    if (url.rfind("https://", 0) != 0) {
+        outError = "Security Block: Only https:// URLs are permitted for downloads.";
+        return false;
+    }
+    std::string request = "silent\nshow-error\nlocation\nfail\n";
+    auto addOption = [&](const char* key, const std::string& value) {
+        request += key;
+        request += " = \"";
+        for (char ch : value) {
+            if (ch == '\\' || ch == '"') request.push_back('\\');
+            request.push_back(ch);
+        }
+        request += "\"\n";
+    };
+    addOption("url", url);
+    for (const auto& [name, value] : headers) {
+        if (value.find_first_of("\r\n") != std::string::npos || value.find('\0') != std::string::npos) {
+            outError = "Invalid HTTP header value.";
+            return false;
+        }
+        addOption("header", name + ": " + value);
+    }
+
+    std::unique_ptr<FILE, decltype(&std::fclose)> config(std::tmpfile(), std::fclose);
+    if (!config) {
+        outError = "Could not create a private curl request stream.";
+        return false;
+    }
+    int configFd = fileno(config.get());
+    if (fcntl(configFd, F_SETFD, FD_CLOEXEC) < 0 ||
+        std::fwrite(request.data(), 1, request.size(), config.get()) != request.size() ||
+        std::fseek(config.get(), 0, SEEK_SET) != 0) {
+        outError = "Could not prepare the curl GET request.";
+        return false;
+    }
+
+    int output[2];
+    if (pipe2(output, O_CLOEXEC) != 0) {
+        outError = "Could not open curl pipe.";
+        return false;
+    }
+
+    pid_t child = -1;
+    posix_spawn_file_actions_t actions;
+    int error = posix_spawn_file_actions_init(&actions);
+    if (error == 0) {
+        error = posix_spawn_file_actions_adddup2(&actions, configFd, STDIN_FILENO);
+        if (error == 0) error = posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
+        if (error == 0) {
+            char executable[] = "curl";
+            char disableConfig[] = "--disable";
+            char configOption[] = "--config";
+            char input[] = "-";
+            char* args[] = {executable, disableConfig, configOption, input, nullptr};
+            error = posix_spawnp(&child, executable, &actions, nullptr, args, environ);
+        }
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    ::close(output[1]);
+    config.reset();
+    if (error != 0) {
+        ::close(output[0]);
+        outError = "Failed to invoke curl for HTTPS GET.";
+        return false;
+    }
+
+    char buf[8192];
+    bool canceled = false;
+    ssize_t bytes;
+    do {
+        bytes = ::read(output[0], buf, sizeof(buf));
+        if (bytes > 0 && !onChunk(buf, static_cast<size_t>(bytes))) {
+            canceled = true;
+            break;
+        }
+    } while (bytes > 0 || (bytes < 0 && errno == EINTR));
+    ::close(output[0]);
+    if (canceled || bytes < 0) kill(child, SIGTERM);
+
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (canceled) return true;
+    if (bytes < 0 || waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        outError = "HTTPS GET request failed.";
+        return false;
+    }
+    return true;
+}
+
+bool Platform::runProcessStream(
+    const std::string& commandLine,
+    const std::string& workingDir,
+    const std::string& stdinData,
+    const std::function<bool(const char* data, size_t len)>& onChunk,
+    int& outExitCode,
+    std::string& outError
+) {
+    outExitCode = -1;
+    if (commandLine.empty()) {
+        outError = "Empty command line.";
+        return false;
+    }
+
+    int inPipe[2], outPipe[2];
+    if (pipe2(inPipe, O_CLOEXEC) != 0) {
+        outError = "Failed to open stdin pipe.";
+        return false;
+    }
+    if (pipe2(outPipe, O_CLOEXEC) != 0) {
+        ::close(inPipe[0]); ::close(inPipe[1]);
+        outError = "Failed to open stdout pipe.";
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        ::close(inPipe[0]); ::close(inPipe[1]);
+        ::close(outPipe[0]); ::close(outPipe[1]);
+        outError = "Failed to fork CLI process.";
+        return false;
+    }
+    if (pid == 0) {
+        dup2(inPipe[0], STDIN_FILENO);
+        dup2(outPipe[1], STDOUT_FILENO);
+        dup2(outPipe[1], STDERR_FILENO);
+        ::close(inPipe[0]); ::close(inPipe[1]);
+        ::close(outPipe[0]); ::close(outPipe[1]);
+        if (!workingDir.empty()) {
+            if (chdir(workingDir.c_str()) != 0) {}
+        }
+        execl("/bin/sh", "sh", "-c", commandLine.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+
+    ::close(inPipe[0]);
+    ::close(outPipe[1]);
+    if (!stdinData.empty()) {
+        size_t sent = 0;
+        while (sent < stdinData.size()) {
+            ssize_t w = ::write(inPipe[1], stdinData.data() + sent, stdinData.size() - sent);
+            if (w <= 0) break;
+            sent += static_cast<size_t>(w);
+        }
+    }
+    ::close(inPipe[1]);
+
+    char buf[4096];
+    bool canceled = false;
+    while (true) {
+        struct pollfd pfd = {};
+        pfd.fd = outPipe[0];
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, 25);
+        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+            ssize_t n = ::read(outPipe[0], buf, sizeof(buf));
+            if (n > 0) {
+                if (!onChunk(buf, static_cast<size_t>(n))) {
+                    canceled = true;
+                    break;
+                }
+            } else if (n == 0) {
+                break;
+            }
+        } else if (pr == 0) {
+            if (!onChunk("", 0)) {
+                canceled = true;
+                break;
+            }
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    ::close(outPipe[0]);
+
+    if (canceled) kill(pid, SIGTERM);
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited > 0 && WIFEXITED(status)) outExitCode = WEXITSTATUS(status);
+    return !canceled;
 }
 
 } // namespace tvs

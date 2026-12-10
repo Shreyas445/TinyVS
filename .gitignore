@@ -33,8 +33,14 @@ build.ninja
 .tinyvs/
 /.config/tinyvs/
 agent_keys.cfg
+cli_agent.cfg
+trusted_publishers.cfg
+installed_extensions.cfg
 settings.cfg
+extensions/
 timeline/
+*.vsix
+*.iss.bak
 *.log
 *.tmp
 *.bak
@@ -44,6 +50,8 @@ timeline/
 .idea/
 .agents/
 .codex/
+.claude/
+.gemini/
 __pycache__/
 *.py[cod]
 .venv/

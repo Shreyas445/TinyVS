@@ -228,14 +228,27 @@ public:
     static bool isDirectory(const std::string& path);
     static std::string absolutePath(const std::string& path);
     static bool createDirectories(const std::string& path);
+    static bool removeDirectoryRecursive(const std::string& path);
     static uint64_t getFileSize(const std::string& path);
     static std::string getAppConfigDir();
+    static std::string getUserHomeDir();
+    static std::string findExecutableInPath(const std::string& exeName);
     static std::string getCurrentWorkingDir();
     static std::string getExecutableDir();
     static void openExternalUrl(const std::string& url);
     static uint64_t monotonicMillis();
     static uint64_t processRamBytes();
     static void setBackgroundThreadPriority();
+
+    // Streaming subprocess runner (stdout+stderr merged, optional stdin, clean cancel on onChunk()==false)
+    static bool runProcessStream(
+        const std::string& commandLine,
+        const std::string& workingDir,
+        const std::string& stdinData,
+        const std::function<bool(const char* data, size_t len)>& onChunk,
+        int& outExitCode,
+        std::string& outError
+    );
 
     // Zero-bloat image loader (WIC on Windows: PNG/JPG/WEBP/BMP/GIF/ICO; BMP/PPM/convert on Linux)
     static bool loadImageFile(const std::string& path, DecodedImage& outImg);
@@ -245,6 +258,14 @@ public:
         const std::string& url,
         const std::vector<std::pair<std::string, std::string>>& headers,
         const std::string& jsonBody,
+        const std::function<bool(const char* data, size_t len)>& onChunk,
+        std::string& outError
+    );
+
+    // Native HTTPS GET client with redirect support & streaming callback (OpenVSX search & .vsix download)
+    static bool httpsGetStream(
+        const std::string& url,
+        const std::vector<std::pair<std::string, std::string>>& headers,
         const std::function<bool(const char* data, size_t len)>& onChunk,
         std::string& outError
     );

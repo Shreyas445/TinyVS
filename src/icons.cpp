@@ -1,42 +1,12 @@
 #include "icons.h"
 #include "renderer.h"
-#include "../resources/tinyvs_logo.h"
+#include "tv_logo_render.h"
+#include <unordered_map>
 
 namespace tvs {
 
 void Icons::renderAppLogoRGBA(int size, uint8_t* rgbaOut) {
-    if (size <= 0 || !rgbaOut) return;
-    constexpr int sourceSize = logo::size;
-    constexpr uint32_t area = sourceSize * sourceSize;
-
-    // Area filtering preserves the silhouette and alpha at taskbar and title-bar sizes.
-    for (int y = 0; y < size; ++y) {
-        const int top = y * sourceSize;
-        const int bottom = top + sourceSize;
-        for (int x = 0; x < size; ++x) {
-            const int left = x * sourceSize;
-            const int right = left + sourceSize;
-            uint32_t red = 0, green = 0, blue = 0, alpha = 0;
-            for (int sy = top / size; sy <= (bottom - 1) / size; ++sy) {
-                int coverageY = std::min(bottom, (sy + 1) * size) - std::max(top, sy * size);
-                for (int sx = left / size; sx <= (right - 1) / size; ++sx) {
-                    int coverageX = std::min(right, (sx + 1) * size) - std::max(left, sx * size);
-                    uint32_t color = logo::palette[logo::pixels[sy * sourceSize + sx]];
-                    uint32_t weightedAlpha = (color & 0xff) * coverageX * coverageY;
-                    red += (color >> 24) * weightedAlpha;
-                    green += ((color >> 16) & 0xff) * weightedAlpha;
-                    blue += ((color >> 8) & 0xff) * weightedAlpha;
-                    alpha += weightedAlpha;
-                }
-            }
-
-            uint8_t* pixel = rgbaOut + (static_cast<size_t>(y) * size + x) * 4;
-            pixel[0] = alpha ? static_cast<uint8_t>((red + alpha / 2) / alpha) : 0;
-            pixel[1] = alpha ? static_cast<uint8_t>((green + alpha / 2) / alpha) : 0;
-            pixel[2] = alpha ? static_cast<uint8_t>((blue + alpha / 2) / alpha) : 0;
-            pixel[3] = static_cast<uint8_t>((alpha + area / 2) / area);
-        }
-    }
+    tvlogo::renderRetroTvLogoRGBA(size, rgbaOut);
 }
 
 void Icons::drawUiIcon(Renderer& r, UiIcon icon, int x, int y, int size, Color c, bool activeFill) {
@@ -372,8 +342,14 @@ void Icons::drawUiIcon(Renderer& r, UiIcon icon, int x, int y, int size, Color c
 FileIconKind Icons::classifyFile(const std::string& filename) {
     std::string low = toLowerAscii(getFileName(filename));
     if (low == "package.json" || low == "package-lock.json") return FileIconKind::NodePackage;
+    if (low == "vercel.json") return FileIconKind::Vercel;
+    if (low == "readme.md" || low == "readme.txt" || low == "readme") return FileIconKind::Readme;
+    if (low == "license" || low == "license.md" || low == "license.txt") return FileIconKind::License;
+    if (low == "dockerfile" || low == "procfile" || low == "docker-compose.yml" || low == "docker-compose.yaml") return FileIconKind::DockerProc;
     if (low == ".gitignore" || low == ".gitattributes" || low == ".gitmodules") return FileIconKind::GitIgnore;
-    if (low == "dockerfile" || low == "makefile" || low == "cmakelists.txt") return FileIconKind::ConfigYamlToml;
+    if (low == ".env" || low.rfind(".env.", 0) == 0) return FileIconKind::EnvFile;
+    if (low.rfind("vite.config.", 0) == 0) return FileIconKind::Vite;
+    if (low == "makefile" || low == "cmakelists.txt") return FileIconKind::ConfigYamlToml;
 
     std::string ext = getExtensionLower(low);
     if (ext == "html" || ext == "htm") return FileIconKind::Html;
@@ -388,168 +364,574 @@ FileIconKind Icons::classifyFile(const std::string& filename) {
     if (ext == "h" || ext == "hpp" || ext == "hxx") return FileIconKind::Header;
     if (ext == "md" || ext == "mdx" || ext == "markdown") return FileIconKind::Markdown;
     if (ext == "json" || ext == "jsonc") return FileIconKind::Json;
+    if (ext == "yml" || ext == "yaml") return FileIconKind::Yaml;
     if (ext == "bat" || ext == "cmd" || ext == "ps1" || ext == "sh" || ext == "bash" || ext == "zsh") return FileIconKind::ShellScript;
     if (ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "gif" || ext == "bmp" || ext == "svg" || ext == "ico") return FileIconKind::Image;
     if (ext == "woff" || ext == "woff2" || ext == "ttf" || ext == "otf") return FileIconKind::FontFile;
     if (ext == "rs") return FileIconKind::Rust;
     if (ext == "go") return FileIconKind::GoLang;
     if (ext == "sql" || ext == "db" || ext == "sqlite") return FileIconKind::Sql;
-    if (ext == "yml" || ext == "yaml" || ext == "toml" || ext == "ini" || ext == "env" || ext == "xml") return FileIconKind::ConfigYamlToml;
+    if (ext == "toml" || ext == "ini" || ext == "xml" || ext == "cfg" || ext == "conf" || ext == "iss") return FileIconKind::ConfigYamlToml;
     if (ext == "zip" || ext == "tar" || ext == "gz" || ext == "7z" || ext == "vsix") return FileIconKind::Archive;
     if (ext == "exe" || ext == "dll" || ext == "so" || ext == "bin") return FileIconKind::BinaryExe;
+    if (ext == "txt" || ext == "log") return FileIconKind::TextFile;
     return FileIconKind::GenericFile;
 }
 
-void Icons::drawFileIcon(Renderer& r, const std::string& filename, int x, int y, int size) {
-    const auto kind = classifyFile(filename);
-    const int cx = x + size / 2, cy = y + size / 2;
-    const auto stroke = [&](int x0, int y0, int x1, int y1, Color color) {
-        r.drawLine(cx + x0, cy + y0, cx + x1, cy + y1, color);
+namespace {
+
+// High-Craft 3x3 Supersampled SDF Icon Engine (normalized [0..16] coordinates -> razor-sharp at any DPI!)
+static inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+struct PxColor {
+    float r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f;
+};
+
+static inline void overPx(PxColor& dst, uint32_t hexRgb, float alpha) {
+    alpha = clamp01(alpha);
+    if (alpha <= 0.0f) return;
+    float sr = static_cast<float>((hexRgb >> 16) & 0xFFu) / 255.0f;
+    float sg = static_cast<float>((hexRgb >> 8) & 0xFFu) / 255.0f;
+    float sb = static_cast<float>(hexRgb & 0xFFu) / 255.0f;
+    float inv = 1.0f - alpha;
+    float outA = alpha + dst.a * inv;
+    if (outA > 1e-6f) {
+        dst.r = (sr * alpha + dst.r * dst.a * inv) / outA;
+        dst.g = (sg * alpha + dst.g * dst.a * inv) / outA;
+        dst.b = (sb * alpha + dst.b * dst.a * inv) / outA;
+    }
+    dst.a = outA;
+}
+
+static inline void overRgb(PxColor& dst, Color c, float cov) {
+    float alpha = clamp01((c.a / 255.0f) * cov);
+    if (alpha <= 0.0f) return;
+    float sr = c.r / 255.0f, sg = c.g / 255.0f, sb = c.b / 255.0f;
+    float inv = 1.0f - alpha;
+    float outA = alpha + dst.a * inv;
+    if (outA > 1e-6f) {
+        dst.r = (sr * alpha + dst.r * dst.a * inv) / outA;
+        dst.g = (sg * alpha + dst.g * dst.a * inv) / outA;
+        dst.b = (sb * alpha + dst.b * dst.a * inv) / outA;
+    }
+    dst.a = outA;
+}
+
+static inline float sdRBox(float x, float y, float cx, float cy, float hw, float hh, float rad) {
+    float dx = std::fabs(x - cx) - (hw - rad);
+    float dy = std::fabs(y - cy) - (hh - rad);
+    float ox = dx > 0.0f ? dx : 0.0f;
+    float oy = dy > 0.0f ? dy : 0.0f;
+    float outside = std::sqrt(ox * ox + oy * oy);
+    float inside = (dx > dy ? dx : dy);
+    if (inside > 0.0f) inside = 0.0f;
+    return outside + inside - rad;
+}
+
+static inline float sdSeg(float px, float py, float ax, float ay, float bx, float by) {
+    float vx = bx - ax, vy = by - ay;
+    float wx = px - ax, wy = py - ay;
+    float l2 = vx * vx + vy * vy;
+    float t = l2 > 1e-6f ? clamp01((wx * vx + wy * vy) / l2) : 0.0f;
+    return std::hypot(px - (ax + t * vx), py - (ay + t * vy));
+}
+
+static inline float sdHex(float x, float y, float cx, float cy, float r) {
+    float px = std::fabs(x - cx);
+    float py = std::fabs(y - cy);
+    // Pointy-top hexagon (like Node.js / C++)
+    return std::max(px * 0.8660254f + py * 0.5f, py) - r;
+}
+
+static inline float sdTri(float px, float py, float x0, float y0, float x1, float y1, float x2, float y2) {
+    auto edge = [&](float ax, float ay, float bx, float by) {
+        return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
     };
-    const auto badge = [&](Color color, bool solid) {
-        Rect box(cx - 5, cy - 5, 10, 10);
-        if (solid) r.drawRect(box, color);
-        else r.drawStrokeRect(box, color);
-    };
+    float e0 = edge(x0, y0, x1, y1);
+    float e1 = edge(x1, y1, x2, y2);
+    float e2 = edge(x2, y2, x0, y0);
+    bool inside = (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0);
+    float d = std::min({sdSeg(px, py, x0, y0, x1, y1), sdSeg(px, py, x1, y1, x2, y2), sdSeg(px, py, x2, y2, x0, y0)});
+    return inside ? -d : d;
+}
+
+static inline float sdRotEllipseRing(float x, float y, float cx, float cy, float a, float b, float deg, float thick) {
+    float rad = deg * 0.0174532925f;
+    float cs = std::cos(rad), sn = std::sin(rad);
+    float dx = x - cx, dy = y - cy;
+    float rx = dx * cs + dy * sn;
+    float ry = -dx * sn + dy * cs;
+    float k0 = std::hypot(rx / a, ry / b);
+    if (k0 < 1e-4f) return std::min(a, b);
+    float k1 = std::hypot(rx / (a * a), ry / (b * b));
+    float d = std::fabs(k0 * (k0 - 1.0f) / std::max(k1, 1e-4f));
+    return d - thick;
+}
+
+static inline float aaFill(float d) { return clamp01(0.45f - d * 1.4f); }
+static inline float aaStroke(float d, float halfW) { return clamp01(0.45f - (d - halfW) * 1.4f); }
+
+static PxColor sampleFileIcon(FileIconKind kind, float x, float y) {
+    PxColor out;
 
     switch (kind) {
-        case FileIconKind::Html: {
-            Color c = Color::hex(0xE67150);
-            stroke(-2, -3, -6, 0, c);
-            stroke(-6, 0, -2, 3, c);
-            stroke(2, -3, 6, 0, c);
-            stroke(6, 0, 2, 3, c);
-            stroke(1, -4, -1, 4, c);
+        case FileIconKind::Python: {
+            // Iconic interlocking Python two-snake silhouette (Blue top-left + Gold bottom-right)
+            float topBar   = sdRBox(x, y, 8.0f, 3.8f, 3.0f, 1.9f, 1.4f);
+            float leftArm  = sdRBox(x, y, 5.2f, 6.7f, 2.9f, 2.3f, 1.4f);
+            float midJoinT = sdRBox(x, y, 8.4f, 6.5f, 2.6f, 1.4f, 1.0f);
+            float dBlue = std::min({topBar, leftArm, midJoinT});
+            if (x > 8.1f && y > 7.7f) dBlue = std::max(dBlue, y - 7.7f);
+            overPx(out, 0x3776AB, aaFill(dBlue));
+            if (y < 7.5f) overPx(out, 0x4B8BBE, aaFill(dBlue) * 0.35f);
+
+            float botBar   = sdRBox(x, y, 8.0f, 12.2f, 3.0f, 1.9f, 1.4f);
+            float rightArm = sdRBox(x, y, 10.8f, 9.3f, 2.9f, 2.3f, 1.4f);
+            float midJoinB = sdRBox(x, y, 7.6f, 9.5f, 2.6f, 1.4f, 1.0f);
+            float dGold = std::min({botBar, rightArm, midJoinB});
+            if (x < 7.9f && y < 8.3f) dGold = std::max(dGold, 8.3f - y);
+            overPx(out, 0xFFD43B, aaFill(dGold));
+            if (y > 9.0f) overPx(out, 0xFFE873, aaFill(dGold) * 0.25f);
+
+            // Crisp eyes on each snake head
+            overPx(out, 0x1E222A, aaFill(std::hypot(x - 6.3f, y - 3.6f) - 0.72f));
+            overPx(out, 0x1E222A, aaFill(std::hypot(x - 9.7f, y - 12.4f) - 0.72f));
             break;
         }
-        case FileIconKind::Css:
-        case FileIconKind::Json: {
-            Color c = kind == FileIconKind::Css ? Color::hex(0x64A9ED) : Color::hex(0xC8AB46);
-            r.drawStrokeRect(Rect(cx - 5, cy - 5, 3, 10), c);
-            r.drawStrokeRect(Rect(cx + 3, cy - 5, 3, 10), c);
-            r.drawRect(Rect(cx - 1, cy, 3, 1), c);
+        case FileIconKind::Html:
+        case FileIconKind::Css: {
+            // HTML5 Orange Shield / CSS3 Blue Shield
+            bool isHtml = (kind == FileIconKind::Html);
+            float d1 = sdTri(x, y, 2.5f, 2.0f, 13.5f, 2.0f, 12.4f, 12.2f);
+            float d2 = sdTri(x, y, 2.5f, 2.0f, 12.4f, 12.2f, 3.6f, 12.2f);
+            float d3 = sdTri(x, y, 3.6f, 12.2f, 12.4f, 12.2f, 8.0f, 14.4f);
+            float shield = std::min({d1, d2, d3});
+            overPx(out, isHtml ? 0xE44D26 : 0x1572B6, aaFill(shield));
+            if (x >= 8.0f) {
+                overPx(out, isHtml ? 0xF16529 : 0x33A9DC, aaFill(shield) * 0.78f);
+            }
+            if (isHtml) {
+                // Crisp white '5' inside shield
+                float s1 = sdSeg(x, y, 10.6f, 4.9f, 5.6f, 4.9f);
+                float s2 = sdSeg(x, y, 5.6f, 4.9f, 5.8f, 7.6f);
+                float s3 = sdSeg(x, y, 5.8f, 7.6f, 10.2f, 7.6f);
+                float s4 = sdSeg(x, y, 10.2f, 7.6f, 9.8f, 10.7f);
+                float s5 = sdSeg(x, y, 9.8f, 10.7f, 8.0f, 11.4f);
+                float s6 = sdSeg(x, y, 8.0f, 11.4f, 6.0f, 10.6f);
+                overPx(out, 0xFFFFFF, aaStroke(std::min({s1, s2, s3, s4, s5, s6}), 0.65f));
+            } else {
+                // Crisp white '3' inside shield
+                float s1 = sdSeg(x, y, 5.4f, 4.9f, 10.5f, 4.9f);
+                float s2 = sdSeg(x, y, 10.5f, 4.9f, 10.2f, 7.8f);
+                float s3 = sdSeg(x, y, 6.2f, 7.8f, 10.2f, 7.8f);
+                float s4 = sdSeg(x, y, 10.2f, 7.8f, 9.8f, 10.8f);
+                float s5 = sdSeg(x, y, 9.8f, 10.8f, 8.0f, 11.4f);
+                float s6 = sdSeg(x, y, 8.0f, 11.4f, 5.8f, 10.6f);
+                overPx(out, 0xFFFFFF, aaStroke(std::min({s1, s2, s3, s4, s5, s6}), 0.65f));
+            }
             break;
         }
         case FileIconKind::Js:
         case FileIconKind::Ts: {
-            bool isTypeScript = kind == FileIconKind::Ts;
-            Color c = isTypeScript ? Color::hex(0x579CE0) : Color::hex(0xE4C65F);
-            badge(c, !isTypeScript);
-            Color ink = isTypeScript ? c : Color::hex(0x3D3313);
-            stroke(-2, -1, 2, -1, ink);
-            stroke(isTypeScript ? 0 : 2, -1, isTypeScript ? 0 : 2, 2, ink);
-            stroke(-1, 2, 2, 2, ink);
+            bool isTs = (kind == FileIconKind::Ts);
+            float box = sdRBox(x, y, 8.0f, 8.0f, 6.0f, 6.0f, 1.8f);
+            overPx(out, isTs ? 0x3178C6 : 0xF7DF1E, aaFill(box));
+            uint32_t ink = isTs ? 0xFFFFFF : 0x1E1E1E;
+            if (!isTs) {
+                // 'J'
+                float j1 = sdSeg(x, y, 6.8f, 6.0f, 6.8f, 10.6f);
+                float j2 = sdSeg(x, y, 6.8f, 10.6f, 5.6f, 11.5f);
+                float j3 = sdSeg(x, y, 5.6f, 11.5f, 4.5f, 10.8f);
+                overPx(out, ink, aaStroke(std::min({j1, j2, j3}), 0.68f));
+            } else {
+                // 'T'
+                float t1 = sdSeg(x, y, 4.1f, 6.3f, 7.7f, 6.3f);
+                float t2 = sdSeg(x, y, 5.9f, 6.3f, 5.9f, 11.5f);
+                overPx(out, ink, aaStroke(std::min(t1, t2), 0.68f));
+            }
+            // 'S'
+            float s1 = sdSeg(x, y, 12.1f, 6.6f, 10.2f, 6.2f);
+            float s2 = sdSeg(x, y, 10.2f, 6.2f, 9.3f, 7.2f);
+            float s3 = sdSeg(x, y, 9.3f, 7.2f, 10.3f, 8.6f);
+            float s4 = sdSeg(x, y, 10.3f, 8.6f, 11.9f, 9.3f);
+            float s5 = sdSeg(x, y, 11.9f, 9.3f, 11.5f, 11.1f);
+            float s6 = sdSeg(x, y, 11.5f, 11.1f, 9.4f, 11.4f);
+            overPx(out, ink, aaStroke(std::min({s1, s2, s3, s4, s5, s6}), 0.65f));
+            break;
+        }
+        case FileIconKind::Vite: {
+            // Signature Vite purple-blue V triangle + golden lightning bolt
+            float vTri = sdTri(x, y, 2.2f, 3.3f, 13.8f, 3.3f, 8.0f, 14.0f);
+            overPx(out, x < 8.0f ? 0x646CFF : 0x41D1FF, aaFill(vTri));
+            float bolt1 = sdTri(x, y, 8.8f, 1.8f, 11.8f, 1.8f, 7.6f, 7.6f);
+            float bolt2 = sdTri(x, y, 7.3f, 6.4f, 10.6f, 6.4f, 7.2f, 12.6f);
+            overPx(out, 0xFFCA28, aaFill(std::min(bolt1, bolt2)));
             break;
         }
         case FileIconKind::JsxReact:
         case FileIconKind::TsxReact: {
-            Color c = kind == FileIconKind::TsxReact ? Color::hex(0x579CE0) : Color::hex(0x57BFCB);
-            r.drawCircleOutline(cx, cy, 4, c);
-            stroke(-5, -3, 5, 3, c);
-            stroke(-5, 3, 5, -3, c);
-            r.drawCircleFilled(cx, cy, 1, c);
+            uint32_t col = (kind == FileIconKind::TsxReact) ? 0x4FC3F7 : 0x61DAFB;
+            float r1 = sdRotEllipseRing(x, y, 8.0f, 8.0f, 6.3f, 2.4f, 0.0f, 0.55f);
+            float r2 = sdRotEllipseRing(x, y, 8.0f, 8.0f, 6.3f, 2.4f, 60.0f, 0.55f);
+            float r3 = sdRotEllipseRing(x, y, 8.0f, 8.0f, 6.3f, 2.4f, -60.0f, 0.55f);
+            overPx(out, col, aaFill(std::min({r1, r2, r3})));
+            overPx(out, col, aaFill(std::hypot(x - 8.0f, y - 8.0f) - 1.45f));
             break;
         }
-        case FileIconKind::Python:
-            r.drawRect(Rect(cx - 5, cy - 5, 7, 5), Color::hex(0x579CE0));
-            r.drawRect(Rect(cx - 2, cy + 1, 7, 5), Color::hex(0xE4C65F));
+        case FileIconKind::NodePackage: {
+            // Iconic Green Node.js Filled Hexagon
+            float hex = sdHex(x, y, 8.0f, 8.0f, 6.2f);
+            overPx(out, 0x68A063, aaFill(hex));
+            if (x > 8.0f) overPx(out, 0x8CC84B, aaFill(hex) * 0.55f);
+            float inner = sdHex(x, y, 8.0f, 8.0f, 2.7f);
+            overPx(out, 0x263B24, aaFill(inner) * 0.75f);
             break;
-        case FileIconKind::Cpp:
-        case FileIconKind::CFile:
-        case FileIconKind::Header: {
-            Color c = kind == FileIconKind::Header ? Color::hex(0xAE87D4) : Color::hex(0x5EA7D3);
-            r.drawCircleOutline(cx, cy, 5, c);
-            if (kind == FileIconKind::Cpp) {
-                stroke(-2, 0, 2, 0, c);
-                stroke(0, -2, 0, 2, c);
-            } else {
-                stroke(-2, 0, 2, 0, c);
-            }
+        }
+        case FileIconKind::Vercel: {
+            float pill = sdRBox(x, y, 8.0f, 8.0f, 6.0f, 6.0f, 2.4f);
+            overPx(out, 0x111111, aaFill(pill));
+            overPx(out, 0x454545, aaStroke(std::fabs(pill), 0.35f));
+            float tri = sdTri(x, y, 8.0f, 4.0f, 12.2f, 11.2f, 3.8f, 11.2f);
+            overPx(out, 0xFFFFFF, aaFill(tri));
+            break;
+        }
+        case FileIconKind::Json: {
+            // Smooth anti-aliased golden curly braces { }
+            float l1 = sdSeg(x, y, 6.5f, 3.0f, 4.9f, 3.5f);
+            float l2 = sdSeg(x, y, 4.9f, 3.5f, 4.9f, 6.8f);
+            float l3 = sdSeg(x, y, 4.9f, 6.8f, 3.2f, 8.0f);
+            float l4 = sdSeg(x, y, 3.2f, 8.0f, 4.9f, 9.2f);
+            float l5 = sdSeg(x, y, 4.9f, 9.2f, 4.9f, 12.5f);
+            float l6 = sdSeg(x, y, 4.9f, 12.5f, 6.5f, 13.0f);
+            float r1 = sdSeg(x, y, 9.5f, 3.0f, 11.1f, 3.5f);
+            float r2 = sdSeg(x, y, 11.1f, 3.5f, 11.1f, 6.8f);
+            float r3 = sdSeg(x, y, 11.1f, 6.8f, 12.8f, 8.0f);
+            float r4 = sdSeg(x, y, 12.8f, 8.0f, 11.1f, 9.2f);
+            float r5 = sdSeg(x, y, 11.1f, 9.2f, 11.1f, 12.5f);
+            float r6 = sdSeg(x, y, 11.1f, 12.5f, 9.5f, 13.0f);
+            float d = std::min({l1, l2, l3, l4, l5, l6, r1, r2, r3, r4, r5, r6});
+            overPx(out, 0xFBC02D, aaStroke(d, 0.72f));
+            break;
+        }
+        case FileIconKind::Readme: {
+            // Material Icon Theme Sky-Blue (i) Info Badge
+            float circ = std::hypot(x - 8.0f, y - 8.0f) - 5.9f;
+            overPx(out, 0x42A5F5, aaFill(circ));
+            overPx(out, 0xFFFFFF, aaFill(std::hypot(x - 8.0f, y - 4.7f) - 0.95f));
+            overPx(out, 0xFFFFFF, aaStroke(sdSeg(x, y, 8.0f, 7.2f, 8.0f, 11.8f), 0.95f));
             break;
         }
         case FileIconKind::Markdown: {
-            Color c = Color::hex(0x72A8DD);
-            r.drawStrokeRect(Rect(cx - 6, cy - 4, 12, 9), c);
-            stroke(0, -2, 0, 2, c);
-            stroke(-2, 0, 0, 2, c);
-            stroke(0, 2, 2, 0, c);
+            float box = sdRBox(x, y, 8.0f, 8.0f, 6.4f, 4.7f, 1.5f);
+            overPx(out, 0x42A5F5, aaFill(box));
+            // M
+            float m1 = sdSeg(x, y, 3.5f, 10.3f, 3.5f, 5.7f);
+            float m2 = sdSeg(x, y, 3.5f, 5.7f, 5.6f, 8.2f);
+            float m3 = sdSeg(x, y, 5.6f, 8.2f, 7.7f, 5.7f);
+            float m4 = sdSeg(x, y, 7.7f, 5.7f, 7.7f, 10.3f);
+            // Down arrow
+            float a1 = sdSeg(x, y, 11.4f, 5.7f, 11.4f, 10.3f);
+            float a2 = sdSeg(x, y, 9.8f, 8.6f, 11.4f, 10.4f);
+            float a3 = sdSeg(x, y, 13.0f, 8.6f, 11.4f, 10.4f);
+            overPx(out, 0xFFFFFF, aaStroke(std::min({m1, m2, m3, m4, a1, a2, a3}), 0.62f));
             break;
         }
-        case FileIconKind::NodePackage:
-            r.drawCircleOutline(cx, cy, 5, Color::hex(0x83B766), 2);
-            break;
         case FileIconKind::GitIgnore: {
-            Color c = Color::hex(0xE67150);
-            r.drawCircleOutline(cx, cy, 5, c);
-            stroke(-3, 3, 3, -3, c);
+            // Official Git Orange-Red Rotated Diamond with Branch Nodes
+            float dx = std::fabs(x - 8.0f), dy = std::fabs(y - 8.0f);
+            float diam = (dx + dy) * 0.70710678f - 4.6f;
+            overPx(out, 0xF05032, aaFill(diam));
+            float s1 = sdSeg(x, y, 7.4f, 4.8f, 7.4f, 11.4f);
+            float s2 = sdSeg(x, y, 7.4f, 6.2f, 10.4f, 9.2f);
+            overPx(out, 0xFFFFFF, aaStroke(std::min(s1, s2), 0.55f));
+            overPx(out, 0xFFFFFF, aaFill(std::hypot(x - 7.4f, y - 5.4f) - 1.0f));
+            overPx(out, 0xFFFFFF, aaFill(std::hypot(x - 7.4f, y - 11.1f) - 1.0f));
+            overPx(out, 0xFFFFFF, aaFill(std::hypot(x - 10.4f, y - 9.2f) - 1.0f));
             break;
         }
-        case FileIconKind::ShellScript: {
-            Color c = Color::hex(0x79B88A);
-            badge(c, false);
-            stroke(-3, -2, 0, 0, c);
-            stroke(0, 0, -3, 2, c);
-            stroke(1, 2, 3, 2, c);
-            break;
-        }
-        case FileIconKind::Image: {
-            Color c = Color::hex(0xB088D5);
-            badge(c, false);
-            stroke(-3, 2, -1, 0, c);
-            stroke(-1, 0, 1, 2, c);
-            stroke(0, 2, 3, -1, c);
-            r.drawRect(Rect(cx + 1, cy - 3, 2, 2), c);
-            break;
-        }
-        case FileIconKind::FontFile: {
-            Color c = Color::hex(0x97A6B6);
-            stroke(-5, -4, 5, -4, c);
-            stroke(0, -4, 0, 4, c);
-            stroke(-2, 4, 2, 4, c);
-            break;
-        }
-        case FileIconKind::Rust:
-        case FileIconKind::ConfigYamlToml:
-            drawUiIcon(r, UiIcon::SettingsGear, x + 1, y + 1, size - 2,
-                       kind == FileIconKind::Rust ? Color::hex(0xD99474) : Color::hex(0x8FA7B0));
-            break;
-        case FileIconKind::GoLang: {
-            Color c = Color::hex(0x60BBCA);
-            stroke(-5, -3, 0, -3, c);
-            stroke(-4, 0, 4, 0, c);
-            stroke(-2, 3, 2, 3, c);
-            break;
-        }
-        case FileIconKind::Sql:
-        case FileIconKind::Archive:
-        case FileIconKind::BinaryExe: {
-            Color c = kind == FileIconKind::Sql ? Color::hex(0xC8AB46) :
-                      kind == FileIconKind::Archive ? Color::hex(0xD99474) : Color::hex(0x8FA7B0);
-            badge(c, false);
-            if (kind == FileIconKind::Archive) stroke(0, -5, 0, 3, c);
-            else {
-                stroke(-3, -2, 3, -2, c);
-                stroke(-3, 1, 3, 1, c);
+        case FileIconKind::Cpp:
+        case FileIconKind::CFile:
+        case FileIconKind::Header: {
+            uint32_t bg = (kind == FileIconKind::Header) ? 0x9B4F96 :
+                          (kind == FileIconKind::Cpp) ? 0x00599C : 0x5C9BD1;
+            float hex = sdHex(x, y, 8.0f, 8.0f, 6.2f);
+            overPx(out, bg, aaFill(hex));
+            if (kind == FileIconKind::Header) {
+                float h1 = sdSeg(x, y, 5.5f, 4.8f, 5.5f, 11.2f);
+                float h2 = sdSeg(x, y, 10.5f, 4.8f, 10.5f, 11.2f);
+                float h3 = sdSeg(x, y, 5.5f, 8.0f, 10.5f, 8.0f);
+                overPx(out, 0xFFFFFF, aaStroke(std::min({h1, h2, h3}), 0.75f));
+            } else {
+                // C arc
+                float cxC = (kind == FileIconKind::Cpp) ? 6.5f : 8.2f;
+                float ring = std::fabs(std::hypot(x - cxC, y - 8.0f) - 2.6f);
+                if (x < cxC + 1.4f) overPx(out, 0xFFFFFF, aaStroke(ring, 0.75f));
+                if (kind == FileIconKind::Cpp) {
+                    float p1 = std::min(sdSeg(x, y, 9.0f, 8.0f, 11.0f, 8.0f), sdSeg(x, y, 10.0f, 7.0f, 10.0f, 9.0f));
+                    float p2 = std::min(sdSeg(x, y, 11.6f, 8.0f, 13.4f, 8.0f), sdSeg(x, y, 12.5f, 7.0f, 12.5f, 9.0f));
+                    overPx(out, 0xFFFFFF, aaStroke(std::min(p1, p2), 0.45f));
+                }
             }
             break;
         }
+        case FileIconKind::Yaml: {
+            // Coral-red YAML structured key-value emblem
+            float box = sdRBox(x, y, 8.0f, 8.0f, 5.6f, 6.0f, 1.5f);
+            overPx(out, 0xE53935, aaFill(box));
+            float l1 = sdSeg(x, y, 4.5f, 5.2f, 7.2f, 5.2f);
+            float l2 = sdSeg(x, y, 8.8f, 5.2f, 11.5f, 5.2f);
+            float l3 = sdSeg(x, y, 5.8f, 8.0f, 11.5f, 8.0f);
+            float l4 = sdSeg(x, y, 5.8f, 10.8f, 10.2f, 10.8f);
+            overPx(out, 0xFFFFFF, aaStroke(std::min({l1, l2, l3, l4}), 0.62f));
+            break;
+        }
+        case FileIconKind::EnvFile: {
+            // Gold Environment Settings Sliders Badge
+            float box = sdRBox(x, y, 8.0f, 8.0f, 5.8f, 5.4f, 1.5f);
+            overPx(out, 0xECD53F, aaFill(box));
+            float l1 = sdSeg(x, y, 4.5f, 5.8f, 11.5f, 5.8f);
+            float l2 = sdSeg(x, y, 4.5f, 10.2f, 11.5f, 10.2f);
+            overPx(out, 0x2B2508, aaStroke(std::min(l1, l2), 0.55f));
+            overPx(out, 0x2B2508, aaFill(std::hypot(x - 6.6f, y - 5.8f) - 1.15f));
+            overPx(out, 0x2B2508, aaFill(std::hypot(x - 9.8f, y - 10.2f) - 1.15f));
+            break;
+        }
+        case FileIconKind::License: {
+            // Gold Ribbon Certificate Seal
+            float medal = std::hypot(x - 8.0f, y - 6.4f) - 4.0f;
+            float rL = sdSeg(x, y, 6.2f, 9.5f, 5.4f, 13.8f);
+            float rR = sdSeg(x, y, 9.8f, 9.5f, 10.6f, 13.8f);
+            overPx(out, 0xFFA000, aaStroke(std::min(rL, rR), 1.0f));
+            overPx(out, 0xFFCA28, aaFill(medal));
+            overPx(out, 0xFFF8E1, aaFill(std::hypot(x - 8.0f, y - 6.4f) - 1.8f));
+            break;
+        }
+        case FileIconKind::DockerProc: {
+            // Indigo/Blue Container Blocks Emblem
+            float box = sdRBox(x, y, 8.0f, 8.0f, 6.0f, 5.6f, 1.6f);
+            overPx(out, 0x5C6BC0, aaFill(box));
+            float b1 = sdRBox(x, y, 5.6f, 6.2f, 1.4f, 1.2f, 0.3f);
+            float b2 = sdRBox(x, y, 9.6f, 6.2f, 1.4f, 1.2f, 0.3f);
+            float b3 = sdRBox(x, y, 8.0f, 10.2f, 3.8f, 1.3f, 0.4f);
+            overPx(out, 0xFFFFFF, aaFill(std::min({b1, b2, b3})));
+            break;
+        }
+        case FileIconKind::ShellScript:
+        case FileIconKind::BinaryExe: {
+            bool isBin = (kind == FileIconKind::BinaryExe);
+            float frame = sdRBox(x, y, 8.0f, 8.0f, 6.2f, 5.2f, 1.5f);
+            overPx(out, 0x22272E, aaFill(frame));
+            overPx(out, isBin ? 0x64B5F6 : 0x4EAA25, aaStroke(std::fabs(frame), 0.55f));
+            float p1 = sdSeg(x, y, 4.4f, 5.8f, 6.8f, 8.0f);
+            float p2 = sdSeg(x, y, 6.8f, 8.0f, 4.4f, 10.2f);
+            float p3 = sdSeg(x, y, 8.0f, 10.2f, 11.4f, 10.2f);
+            overPx(out, isBin ? 0x90CAF9 : 0x7EE787, aaStroke(std::min({p1, p2, p3}), 0.65f));
+            break;
+        }
+        case FileIconKind::Image: {
+            float card = sdRBox(x, y, 8.0f, 8.0f, 6.2f, 5.4f, 1.6f);
+            overPx(out, 0x8E24AA, aaFill(card));
+            overPx(out, 0xCE93D8, aaStroke(std::fabs(card), 0.4f));
+            float m1 = sdTri(x, y, 2.8f, 12.6f, 6.6f, 6.8f, 10.4f, 12.6f);
+            float m2 = sdTri(x, y, 7.6f, 12.6f, 10.8f, 8.2f, 13.4f, 12.6f);
+            overPx(out, 0xE1BEE7, aaFill(std::max(m1, card)));
+            overPx(out, 0xBA68C8, aaFill(std::max(m2, card)));
+            overPx(out, 0xFFCA28, aaFill(std::hypot(x - 11.0f, y - 5.2f) - 1.35f));
+            break;
+        }
+        case FileIconKind::Rust: {
+            float ring = std::fabs(std::hypot(x - 8.0f, y - 8.0f) - 4.4f);
+            overPx(out, 0xDEA584, aaStroke(ring, 1.25f));
+            overPx(out, 0xDEA584, aaFill(std::hypot(x - 8.0f, y - 8.0f) - 1.8f));
+            break;
+        }
+        case FileIconKind::GoLang: {
+            float pill = sdRBox(x, y, 8.0f, 8.0f, 6.4f, 4.2f, 2.0f);
+            overPx(out, 0x00ADD8, aaFill(pill));
+            overPx(out, 0xFFFFFF, aaStroke(std::fabs(std::hypot(x - 5.6f, y - 8.0f) - 1.7f), 0.62f));
+            overPx(out, 0xFFFFFF, aaStroke(std::fabs(std::hypot(x - 10.4f, y - 8.0f) - 1.7f), 0.62f));
+            break;
+        }
+        case FileIconKind::Sql: {
+            // 3D Database Cylinder
+            float body = sdRBox(x, y, 8.0f, 8.6f, 4.8f, 4.6f, 1.6f);
+            overPx(out, 0xFFA000, aaFill(body));
+            float topCap = sdRBox(x, y, 8.0f, 4.6f, 4.8f, 1.7f, 1.5f);
+            overPx(out, 0xFFD54F, aaFill(topCap));
+            float r1 = sdSeg(x, y, 4.2f, 8.2f, 11.8f, 8.2f);
+            float r2 = sdSeg(x, y, 4.2f, 10.6f, 11.8f, 10.6f);
+            overPx(out, 0x4E342E, aaStroke(std::min(r1, r2), 0.45f));
+            break;
+        }
+        case FileIconKind::FontFile: {
+            float a1 = sdSeg(x, y, 4.2f, 12.8f, 8.0f, 3.2f);
+            float a2 = sdSeg(x, y, 8.0f, 3.2f, 11.8f, 12.8f);
+            float a3 = sdSeg(x, y, 5.4f, 9.6f, 10.6f, 9.6f);
+            overPx(out, 0x90CAF9, aaStroke(std::min({a1, a2, a3}), 0.85f));
+            break;
+        }
+        case FileIconKind::Archive: {
+            float box = sdRBox(x, y, 8.0f, 8.2f, 5.6f, 5.6f, 1.5f);
+            overPx(out, 0xD99474, aaFill(box));
+            overPx(out, 0x3E2723, aaStroke(sdSeg(x, y, 8.0f, 3.0f, 8.0f, 13.0f), 0.7f));
+            overPx(out, 0xFFF8E1, aaFill(sdRBox(x, y, 8.0f, 7.6f, 1.4f, 1.8f, 0.4f)));
+            break;
+        }
+        case FileIconKind::ConfigYamlToml: {
+            // Precision Gear
+            float dC = std::hypot(x - 8.0f, y - 8.0f);
+            float ang = std::atan2(y - 8.0f, x - 8.0f);
+            float gearR = 4.6f + 1.15f * std::cos(ang * 8.0f);
+            float gear = std::max(dC - gearR, 2.2f - dC);
+            overPx(out, 0x90A4AE, aaFill(gear));
+            break;
+        }
+        case FileIconKind::TextFile:
         case FileIconKind::GenericFile: {
-            Color c = Color::hex(0x97A6B6);
-            r.drawStrokeRect(Rect(cx - 4, cy - 6, 9, 12), c);
-            stroke(-2, -2, 2, -2, c);
-            stroke(-2, 1, 1, 1, c);
+            // Crisp Folded-Corner Document Page
+            bool isTxt = (kind == FileIconKind::TextFile);
+            float page = sdRBox(x, y, 8.0f, 8.0f, 4.9f, 6.1f, 1.0f);
+            if (x > 9.4f && y < 5.4f && (x - 9.4f) + (5.4f - y) > 3.5f) page = 2.0f;
+            overPx(out, isTxt ? 0x64B5F6 : 0x90A4AE, aaFill(page));
+            float fold = sdTri(x, y, 9.4f, 1.9f, 12.9f, 5.4f, 9.4f, 5.4f);
+            overPx(out, isTxt ? 0xBBDEFB : 0xCFD8DC, aaFill(fold));
+            float l1 = sdSeg(x, y, 5.0f, 7.6f, 11.0f, 7.6f);
+            float l2 = sdSeg(x, y, 5.0f, 9.8f, 11.0f, 9.8f);
+            float l3 = sdSeg(x, y, 5.0f, 12.0f, 8.8f, 12.0f);
+            overPx(out, 0x1E222A, aaStroke(std::min({l1, l2, l3}), 0.48f));
             break;
         }
     }
+    return out;
+}
+
+static PxColor sampleFolderIcon(FolderIconStyle st, bool isOpen, float x, float y) {
+    PxColor out;
+    // Back tab + upper folder shell
+    float tab = sdRBox(x, y, 5.0f, 4.2f, 3.4f, 1.6f, 0.9f);
+    float backBody = sdRBox(x, y, 8.0f, 8.6f, 6.4f, 4.6f, 1.3f);
+    float backShape = std::min(tab, backBody);
+    overRgb(out, st.tab, aaFill(backShape));
+
+    if (isOpen) {
+        // Subtle open document peek inside folder
+        float paper = sdRBox(x, y, 8.2f, 6.6f, 4.6f, 2.0f, 0.6f);
+        overPx(out, 0xFFFFFF, aaFill(paper) * 0.25f);
+        // Slightly tilted open front flap
+        float slant = (y - 6.6f) * 0.14f;
+        float flap = sdRBox(x + slant, y, 8.4f, 10.0f, 6.3f, 3.4f, 1.2f);
+        overRgb(out, st.fill, aaFill(flap));
+        // Subtle top rim highlight on flap
+        if (y > 6.4f && y < 7.6f) overPx(out, 0xFFFFFF, aaFill(flap) * 0.20f);
+    } else {
+        float front = sdRBox(x, y, 8.0f, 9.1f, 6.4f, 4.1f, 1.3f);
+        overRgb(out, st.fill, aaFill(front));
+        if (y > 4.9f && y < 6.2f) overPx(out, 0xFFFFFF, aaFill(front) * 0.16f);
+    }
+    return out;
+}
+
+static const std::vector<uint32_t>& getCachedFileSprite(FileIconKind kind, int pxSize) {
+    static std::unordered_map<uint64_t, std::vector<uint32_t>> cache;
+    uint64_t key = (static_cast<uint64_t>(kind) << 16) | static_cast<uint64_t>(pxSize);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+
+    std::vector<uint32_t> buf(static_cast<size_t>(pxSize) * static_cast<size_t>(pxSize), 0);
+    const int SS = 3;
+    const float invSS = 1.0f / static_cast<float>(SS * SS);
+    const float scale = 16.0f / static_cast<float>(pxSize);
+
+    for (int py = 0; py < pxSize; ++py) {
+        for (int px = 0; px < pxSize; ++px) {
+            float rS = 0, gS = 0, bS = 0, aS = 0;
+            for (int sy = 0; sy < SS; ++sy) {
+                for (int sx = 0; sx < SS; ++sx) {
+                    float ux = (static_cast<float>(px) + (static_cast<float>(sx) + 0.5f) / SS) * scale;
+                    float uy = (static_cast<float>(py) + (static_cast<float>(sy) + 0.5f) / SS) * scale;
+                    PxColor c = sampleFileIcon(kind, ux, uy);
+                    rS += c.r * c.a;
+                    gS += c.g * c.a;
+                    bS += c.b * c.a;
+                    aS += c.a;
+                }
+            }
+            float a = aS * invSS;
+            float r = aS > 1e-6f ? rS / aS : 0.0f;
+            float g = aS > 1e-6f ? gS / aS : 0.0f;
+            float b = aS > 1e-6f ? bS / aS : 0.0f;
+            uint32_t ia = static_cast<uint32_t>(clamp01(a) * 255.0f + 0.5f);
+            uint32_t ir = static_cast<uint32_t>(clamp01(r) * 255.0f + 0.5f);
+            uint32_t ig = static_cast<uint32_t>(clamp01(g) * 255.0f + 0.5f);
+            uint32_t ib = static_cast<uint32_t>(clamp01(b) * 255.0f + 0.5f);
+            buf[static_cast<size_t>(py) * pxSize + px] = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+        }
+    }
+    auto res = cache.emplace(key, std::move(buf));
+    return res.first->second;
+}
+
+static const std::vector<uint32_t>& getCachedFolderSprite(FolderIconStyle st, bool isOpen, int pxSize) {
+    static std::unordered_map<uint64_t, std::vector<uint32_t>> cache;
+    uint64_t colorId = (static_cast<uint64_t>(st.fill.r) << 16) | (static_cast<uint64_t>(st.fill.g) << 8) | st.fill.b;
+    uint64_t key = (colorId << 20) | (static_cast<uint64_t>(isOpen ? 1 : 0) << 16) | static_cast<uint64_t>(pxSize);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+
+    std::vector<uint32_t> buf(static_cast<size_t>(pxSize) * static_cast<size_t>(pxSize), 0);
+    const int SS = 3;
+    const float invSS = 1.0f / static_cast<float>(SS * SS);
+    const float scale = 16.0f / static_cast<float>(pxSize);
+
+    for (int py = 0; py < pxSize; ++py) {
+        for (int px = 0; px < pxSize; ++px) {
+            float rS = 0, gS = 0, bS = 0, aS = 0;
+            for (int sy = 0; sy < SS; ++sy) {
+                for (int sx = 0; sx < SS; ++sx) {
+                    float ux = (static_cast<float>(px) + (static_cast<float>(sx) + 0.5f) / SS) * scale;
+                    float uy = (static_cast<float>(py) + (static_cast<float>(sy) + 0.5f) / SS) * scale;
+                    PxColor c = sampleFolderIcon(st, isOpen, ux, uy);
+                    rS += c.r * c.a;
+                    gS += c.g * c.a;
+                    bS += c.b * c.a;
+                    aS += c.a;
+                }
+            }
+            float a = aS * invSS;
+            float r = aS > 1e-6f ? rS / aS : 0.0f;
+            float g = aS > 1e-6f ? gS / aS : 0.0f;
+            float b = aS > 1e-6f ? bS / aS : 0.0f;
+            uint32_t ia = static_cast<uint32_t>(clamp01(a) * 255.0f + 0.5f);
+            uint32_t ir = static_cast<uint32_t>(clamp01(r) * 255.0f + 0.5f);
+            uint32_t ig = static_cast<uint32_t>(clamp01(g) * 255.0f + 0.5f);
+            uint32_t ib = static_cast<uint32_t>(clamp01(b) * 255.0f + 0.5f);
+            buf[static_cast<size_t>(py) * pxSize + px] = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+        }
+    }
+    auto res = cache.emplace(key, std::move(buf));
+    return res.first->second;
+}
+
+} // namespace
+
+void Icons::drawFileIcon(Renderer& r, const std::string& filename, int x, int y, int size) {
+    if (size <= 0) return;
+    int px = std::clamp(r.toPixelLength(size), 12, 48);
+    const auto& sprite = getCachedFileSprite(classifyFile(filename), px);
+    r.drawImageBGRA(Rect(x, y, size, size), sprite.data(), px, px);
 }
 
 FolderIconStyle Icons::classifyFolder(const std::string& folderName) {
     std::string low = toLowerAscii(folderName);
     if (low == "src" || low == "source" || low == "lib")
         return {Color::hex(0x4CAF50), Color::hex(0x388E3C)};
-    if (low == "components" || low == "views" || low == "ui")
+    if (low == "backend" || low == "server" || low == "api")
+        return {Color::hex(0x5C6BC0), Color::hex(0x3F51B5)};
+    if (low == "frontend" || low == "client" || low == "web")
+        return {Color::hex(0x26A69A), Color::hex(0x00897B)};
+    if (low == "components" || low == "views" || low == "ui" || low == "game")
         return {Color::hex(0xAB47BC), Color::hex(0x8E24AA)};
-    if (low == "app" || low == "pages" || low == "routes")
+    if (low == "app" || low == "pages" || low == "routes" || low == "security")
         return {Color::hex(0xEF5350), Color::hex(0xD32F2F)};
     if (low == "public" || low == "static" || low == "www")
         return {Color::hex(0x29B6F6), Color::hex(0x0288D1)};
@@ -563,24 +945,16 @@ FolderIconStyle Icons::classifyFolder(const std::string& folderName) {
         return {Color::hex(0x26A69A), Color::hex(0x00897B)};
     if (low == "tools" || low == "scripts" || low == "installer")
         return {Color::hex(0x42A5F5), Color::hex(0x1E88E5)};
+    if (low == "__pycache__" || low == ".git" || low == "cache")
+        return {Color::hex(0x607D8B), Color::hex(0x455A64)};
     return {Color::hex(0x90A4AE), Color::hex(0x78909C)};
 }
 
 void Icons::drawFolderIcon(Renderer& r, const std::string& folderName, bool isOpen, int x, int y, int size) {
-    FolderIconStyle st = classifyFolder(folderName);
-    int w = std::max(10, size - 3);
-    int h = std::max(8, size * 62 / 100);
-    int fx = x + (size - w) / 2;
-    int fy = y + (size - h) / 2 + 1;
-
-    // Folder top tab
-    r.drawRect(Rect(fx, fy - 2, w * 44 / 100, 3), st.tab);
-    if (isOpen) {
-        r.drawStrokeRect(Rect(fx, fy, w, h), st.fill, 1);
-        r.drawRect(Rect(fx + 1, fy + 3, w - 2, h - 4), st.fill.withAlpha(200));
-    } else {
-        r.drawRect(Rect(fx, fy, w, h), st.fill);
-    }
+    if (size <= 0) return;
+    int px = std::clamp(r.toPixelLength(size), 12, 48);
+    const auto& sprite = getCachedFolderSprite(classifyFolder(folderName), isOpen, px);
+    r.drawImageBGRA(Rect(x, y, size, size), sprite.data(), px, px);
 }
 
 } // namespace tvs

@@ -198,10 +198,118 @@ Workbench::Workbench(Platform& platform, Renderer& renderer)
       workspace_(platform),
       terminals_(platform),
       agent_(platform),
+      cliAgent_(platform),
+      extensions_(platform),
       theme_(Theme::darkModern()) {
     loadSettings();
     buildMenus();
     buildCommandRegistry();
+}
+
+Workbench::~Workbench() {
+    updateCancel_.store(true);
+    if (updateThread_.joinable()) {
+        updateThread_.join();
+    }
+}
+
+void Workbench::checkForUpdatesAsync() {
+    if (updateChecking_.exchange(true)) {
+        statusToast_ = "Already checking for updates...";
+        return;
+    }
+    if (updateThread_.joinable()) {
+        updateThread_.join();
+    }
+    updateCancel_.store(false);
+    statusToast_ = std::string("Checking for Tiny VS updates (current v") + TINYVS_VERSION + ")...";
+
+    updateThread_ = std::thread([this]() {
+        auto parseVer = [](const std::string& s, int& maj, int& min, int& pat) -> bool {
+            maj = min = pat = 0;
+            size_t i = 0;
+            while (i < s.size() && (s[i] == 'v' || s[i] == 'V' || s[i] == ' ')) ++i;
+            if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+            int parts[3] = {0, 0, 0};
+            int p = 0;
+            while (i < s.size() && p < 3) {
+                if (!std::isdigit(static_cast<unsigned char>(s[i]))) break;
+                int val = 0;
+                while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+                    if (val < 100000) val = val * 10 + (s[i] - '0');
+                    ++i;
+                }
+                parts[p++] = val;
+                if (i < s.size() && s[i] == '.') ++i;
+                else break;
+            }
+            maj = parts[0];
+            min = parts[1];
+            pat = parts[2];
+            return p > 0;
+        };
+
+        std::string body;
+        std::string err;
+        std::vector<std::pair<std::string, std::string>> headers = {
+            {"Accept", "application/vnd.github+json"},
+            {"User-Agent", std::string("TinyVS/") + TINYVS_VERSION}
+        };
+        bool ok = Platform::httpsGetStream(
+            "https://api.github.com/repos/Shreyas445/TinyVS/releases/latest",
+            headers,
+            [&](const char* data, size_t len) -> bool {
+                if (updateCancel_.load()) return false;
+                if (body.size() + len > 256 * 1024) return false;
+                body.append(data, len);
+                return true;
+            },
+            err
+        );
+
+        std::string toast;
+        std::string openUrl;
+        if (ok && !body.empty()) {
+            size_t keyPos = body.find("\"tag_name\"");
+            std::string tag;
+            if (keyPos != std::string::npos) {
+                size_t colon = body.find(':', keyPos + 10);
+                size_t q1 = (colon != std::string::npos) ? body.find('"', colon + 1) : std::string::npos;
+                size_t q2 = (q1 != std::string::npos) ? body.find('"', q1 + 1) : std::string::npos;
+                if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1 && q2 - q1 < 48) {
+                    tag = body.substr(q1 + 1, q2 - q1 - 1);
+                }
+            }
+            int cMaj = 0, cMin = 0, cPat = 0;
+            int rMaj = 0, rMin = 0, rPat = 0;
+            if (parseVer(TINYVS_VERSION, cMaj, cMin, cPat) && parseVer(tag, rMaj, rMin, rPat)) {
+                bool newer = (rMaj > cMaj) ||
+                             (rMaj == cMaj && rMin > cMin) ||
+                             (rMaj == cMaj && rMin == cMin && rPat > cPat);
+                if (newer) {
+                    toast = "Update available: " + tag + " — opening official GitHub Release (in-place upgrade)";
+                    openUrl = "https://github.com/Shreyas445/TinyVS/releases/latest";
+                } else {
+                    toast = std::string("Tiny VS v") + TINYVS_VERSION + " is up to date!";
+                }
+            } else {
+                toast = std::string("Tiny VS v") + TINYVS_VERSION + " (no newer GitHub release found)";
+            }
+        } else {
+            toast = std::string("Tiny VS v") + TINYVS_VERSION + " — no newer GitHub release found";
+        }
+
+        if (!updateCancel_.load()) {
+            {
+                std::lock_guard<std::mutex> lk(updateMutex_);
+                pendingUpdateToast_ = std::move(toast);
+                pendingUpdateUrl_ = std::move(openUrl);
+            }
+            hasUpdateResult_.store(true);
+            platform_.wakeEventLoop();
+        }
+        updateChecking_.store(false);
+    });
 }
 
 void Workbench::initialize(const std::vector<std::string>& cliArgs) {
@@ -428,6 +536,69 @@ void Workbench::openFileInTab(const std::string& path, int lineJump, int colJump
     updateWindowTitle();
 }
 
+void Workbench::openExtensionDetailTab(const MarketplaceItem& item) {
+    if (item.id.empty()) return;
+
+    // Focus existing Extension Detail tab if already open for this extension
+    std::string lowId = toLowerAscii(item.id);
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (tabs_[i]->mode == TabContentMode::ExtensionDetail &&
+            toLowerAscii(tabs_[i]->extItem.id) == lowId) {
+            selectedTabIndex() = static_cast<int>(i);
+            tabs_[i]->extItem = item;
+            extensions_.fetchExtensionDetails(item);
+            focus_ = FocusTarget::Editor;
+            updateWindowTitle();
+            return;
+        }
+    }
+
+    auto tab = std::make_unique<EditorTab>();
+    tab->doc = std::make_unique<PieceTreeDocument>();
+    tab->doc->loadFromString("", "Extension: " + item.displayName);
+    tab->mode = TabContentMode::ExtensionDetail;
+    tab->langProfile = {LangId::PlainText, "Extension", "", "", ""};
+    tab->extItem = item;
+    tab->extSubTab = 0;
+    tab->extScrollPx = 0;
+
+    tabs_.push_back(std::move(tab));
+    selectedTabIndex() = static_cast<int>(tabs_.size()) - 1;
+    if (secondaryTabIdx_ < 0 && tabs_.size() >= 2) secondaryTabIdx_ = 0;
+
+    extensions_.fetchExtensionDetails(item);
+    focus_ = FocusTarget::Editor;
+    updateWindowTitle();
+}
+
+void Workbench::uninstallExtensionWithThemeReset(const std::string& extensionId, const std::string& displayLabel) {
+    bool resetTheme = (!activeThemeExtId_.empty() && toLowerAscii(activeThemeExtId_) == toLowerAscii(extensionId));
+    if (!resetTheme && themeIndex_ < 0) {
+        InstalledExtension inst;
+        if (extensions_.findInstalled(extensionId, inst)) {
+            for (const auto& th : inst.themes) {
+                if (toLowerAscii(th.label) == toLowerAscii(theme_.name)) {
+                    resetTheme = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    extensions_.uninstallExtension(extensionId);
+
+    if (resetTheme) {
+        themeIndex_ = 0;
+        theme_ = Theme::darkModern();
+        activeThemeExtId_.clear();
+        renderer_.invalidateAll();
+        saveSettings();
+        statusToast_ = "Uninstalled " + displayLabel + " (reverted to Dark Modern)";
+    } else {
+        statusToast_ = "Uninstalled " + displayLabel;
+    }
+}
+
 void Workbench::closeTab(int idx) {
     if (idx < 0 || idx >= static_cast<int>(tabs_.size())) return;
     if (!tabs_[static_cast<size_t>(idx)]->doc->filePath().empty()) {
@@ -544,9 +715,11 @@ void Workbench::buildMenus() {
     }};
 
     TopMenu helpMenu{"Help", {}, {
-        {"Show All Commands","Ctrl+Shift+P", "view.commandPalette", false, false},
-        {"Configure AI Key...","",           "agent.setKey", true, false},
-        {"About Tiny VS (Open Source MIT)", "", "help.about", false, false}
+        {"Show All Commands",  "Ctrl+Shift+P", "view.commandPalette", false, false},
+        {"Configure AI Key...", "",            "agent.setKey", true, false},
+        {"Check for Updates...", "",           "help.checkUpdates", false, false},
+        {"Report Bugs...",     "",             "help.reportBugs", false, false},
+        {std::string("About Tiny VS v") + TINYVS_VERSION + " (GitHub)", "", "help.about", false, false}
     }};
 
     menus_ = {fileMenu, editMenu, selMenu, viewMenu, goMenu, runMenu, termMenu, helpMenu};
@@ -561,6 +734,9 @@ void Workbench::buildCommandRegistry() {
         }
     }
     commands_.push_back({"theme.loadJson", "Preferences: Load VS Code Theme JSON File...", ""});
+    commands_.push_back({"ext.installVsix", "Extensions: Install from VSIX...", ""});
+    commands_.push_back({"agent.prettyCli", "AI Agent: Toggle Pretty CLI (Codex / Gemini / Claude)", ""});
+    commands_.push_back({"agent.customCli", "AI Agent: Set Custom CLI Command...", ""});
     commands_.push_back({"agent.setModel", "AI Agent: Set Custom Model Name...", ""});
     commands_.push_back({"file.reopenClosed", "View: Reopen Closed Editor", "Ctrl+Shift+T"});
     commands_.push_back({"file.newFolder", "Explorer: New Folder in Workspace...", ""});
@@ -614,6 +790,7 @@ void Workbench::executeCommand(const std::string& cmdId) {
         }
         if (!tab->doc->filePath().empty()) {
             workspace_.recordTimelineSnapshot(tab->doc->filePath(), tab->doc->getTextRange(0, std::min<size_t>(tab->doc->totalBytes(), 512 * 1024)));
+            workspace_.refreshGitStatus();
             statusToast_ = "Saved " + tab->doc->displayName();
         }
         updateWindowTitle();
@@ -632,6 +809,7 @@ void Workbench::executeCommand(const std::string& cmdId) {
                 t->doc->saveToFile();
             }
         }
+        workspace_.refreshGitStatus();
         statusToast_ = "Saved all modified files";
         updateWindowTitle();
     } else if (cmdId == "file.toggleAutoSave") {
@@ -733,9 +911,12 @@ void Workbench::executeCommand(const std::string& cmdId) {
     } else if (cmdId == "view.scm") {
         showLeftSidebar_ = true;
         activityTab_ = ActivityTab::SourceControl;
+        workspace_.refreshGitStatus();
     } else if (cmdId == "view.extensions") {
         showLeftSidebar_ = true;
         activityTab_ = ActivityTab::Extensions;
+        focus_ = FocusTarget::ExtensionsSearchInput;
+        extensions_.loadPopularCatalog();
     } else if (cmdId == "view.toggleLeftSidebar") {
         showLeftSidebar_ = !showLeftSidebar_;
         buildMenus();
@@ -748,7 +929,7 @@ void Workbench::executeCommand(const std::string& cmdId) {
         buildMenus();
     } else if (cmdId == "view.toggleAgent") {
         showRightAgent_ = !showRightAgent_;
-        if (!showRightAgent_ && focus_ == FocusTarget::AgentInput) focus_ = FocusTarget::Editor;
+        if (!showRightAgent_ && (focus_ == FocusTarget::AgentInput || focus_ == FocusTarget::CliTui)) focus_ = FocusTarget::Editor;
         buildMenus();
     } else if (cmdId == "view.splitEditor") {
         splitEditorRight_ = !splitEditorRight_ && !tabs_.empty();
@@ -783,6 +964,7 @@ void Workbench::executeCommand(const std::string& cmdId) {
         themeIndex_ = (themeIndex_ + 1) % 3;
         theme_ = (themeIndex_ == 1) ? Theme::darkClassicPlus() :
                  (themeIndex_ == 2) ? Theme::lightModern() : Theme::darkModern();
+        activeThemeExtId_.clear();
         renderer_.invalidateAll();
         saveSettings();
         statusToast_ = "Theme: " + theme_.name;
@@ -790,9 +972,24 @@ void Workbench::executeCommand(const std::string& cmdId) {
         std::string p = platform_.openFileDialog("");
         Theme loaded;
         if (!p.empty() && AgentPanel::loadVsCodeThemeJson(p, loaded)) {
+            themeIndex_ = -1;
             theme_ = loaded;
+            activeThemeExtId_.clear();
             renderer_.invalidateAll();
             statusToast_ = "Loaded Theme: " + loaded.name;
+        }
+    } else if (cmdId == "ext.installVsix") {
+        std::string p = platform_.openFileDialog("");
+        if (!p.empty()) {
+            MarketplaceItem item;
+            std::string err;
+            if (extensions_.inspectLocalVsixForTrust(p, item, err)) {
+                pendingTrustItem_ = std::move(item);
+                trustRememberPublisher_ = false;
+                showTrustModal_ = true;
+            } else {
+                statusToast_ = "VSIX error: " + err;
+            }
         }
     } else if (cmdId == "go.back") {
         if (navHistoryPos_ > 0) {
@@ -840,12 +1037,39 @@ void Workbench::executeCommand(const std::string& cmdId) {
         paletteMode_ = PaletteMode::ApiKeyPrompt;
         paletteInput_ = agent_.apiKey();
         focus_ = FocusTarget::PaletteInput;
+    } else if (cmdId == "agent.prettyCli") {
+        showRightAgent_ = true;
+        if (!agentCliMode_) {
+            agentCliMode_ = true;
+            cliPrettyMode_ = true;
+            cliAgent_.scanInstalledClis();
+        } else {
+            cliPrettyMode_ = !cliPrettyMode_;
+            if (!cliPrettyMode_) {
+                cliAgent_.ensureTuiRunning(workspace_.rootPath(), 60, 24, false);
+                focus_ = FocusTarget::CliTui;
+            } else {
+                cliAgent_.scanInstalledClis();
+                focus_ = FocusTarget::AgentInput;
+            }
+        }
+        buildMenus();
+    } else if (cmdId == "agent.customCli") {
+        paletteMode_ = PaletteMode::CustomCliPrompt;
+        paletteInput_ = cliAgent_.customCommand();
+        focus_ = FocusTarget::PaletteInput;
     } else if (cmdId == "agent.setModel") {
         paletteMode_ = PaletteMode::ModelNamePrompt;
         paletteInput_ = agent_.modelName();
         focus_ = FocusTarget::PaletteInput;
+    } else if (cmdId == "help.checkUpdates") {
+        checkForUpdatesAsync();
+    } else if (cmdId == "help.reportBugs") {
+        Platform::openExternalUrl("https://github.com/Shreyas445/TinyVS/issues");
+        statusToast_ = "Opened GitHub Issues (Report Bugs)";
     } else if (cmdId == "help.about") {
-        statusToast_ = "Tiny VS v1.0.0 (MIT Open Source) - Ultra-Lightweight Native C++ IDE";
+        Platform::openExternalUrl("https://github.com/Shreyas445/TinyVS");
+        statusToast_ = std::string("Opened Tiny VS v") + TINYVS_VERSION + " on GitHub (MIT Open Source)";
     }
 }
 
@@ -957,7 +1181,7 @@ HitTestZone Workbench::hitTestTitleBar(int x, int y) const {
 
 bool Workbench::needsCursorBlinkTimer() const {
     return platform_.isFocused() && focus_ == FocusTarget::Editor &&
-           paletteMode_ == PaletteMode::Closed && openMenuIdx_ < 0 && visibleEditorCaret_;
+           paletteMode_ == PaletteMode::Closed && openMenuIdx_ < 0 && !showTrustModal_ && visibleEditorCaret_;
 }
 
 void Workbench::tickCursorBlink() {
@@ -1040,6 +1264,34 @@ void Workbench::render(int width, int height) {
         lastRamPollMs_ = now;
     }
 
+    if (hasUpdateResult_.exchange(false)) {
+        std::string toast;
+        std::string url;
+        {
+            std::lock_guard<std::mutex> lk(updateMutex_);
+            toast = std::move(pendingUpdateToast_);
+            url = std::move(pendingUpdateUrl_);
+        }
+        if (!toast.empty()) statusToast_ = std::move(toast);
+        if (!url.empty()) Platform::openExternalUrl(url);
+    }
+
+    bool extBusy = extensions_.isInstalling();
+    if (wasExtInstalling_ && !extBusy) {
+        std::string doneMsg = extensions_.statusMessage();
+        if (!doneMsg.empty()) statusToast_ = doneMsg;
+    }
+    wasExtInstalling_ = extBusy;
+
+    if (cliAgent_.consumeWorkspaceModifiedFlag()) {
+        workspace_.refreshTree();
+        for (auto& t : tabs_) {
+            if (t->mode == TabContentMode::Code && !t->doc->isDirty() && !t->doc->filePath().empty()) {
+                t->doc->loadFromFile(t->doc->filePath());
+            }
+        }
+    }
+
     renderer_.beginFrame(theme_.editorBg);
     hoverCandidate_.target = {};
 
@@ -1059,6 +1311,10 @@ void Workbench::render(int width, int height) {
     if (openMenuIdx_ >= 0) {
         hoverCandidate_.target = {};
         renderOpenDropdownMenu();
+    }
+    if (showTrustModal_) {
+        hoverCandidate_.target = {};
+        renderPublisherTrustModal();
     }
     renderTooltip();
 
@@ -1158,6 +1414,17 @@ void Workbench::renderActivityBar() {
         if (active) renderer_.drawRect(Rect(slot.x + 1, slot.y + 13, 2, slot.h - 26), theme_.tabActiveTopBorder);
         Color icCol = (active || hov) ? theme_.activityBarFg : theme_.activityBarInactiveFg;
         Icons::drawUiIcon(renderer_, topIcons[i], slot.x + (slot.w - 20) / 2, slot.y + (slot.h - 20) / 2, 20, icCol, active);
+        if (i == static_cast<int>(ActivityTab::SourceControl)) {
+            int gitCnt = workspace_.modifiedCount();
+            if (gitCnt > 0) {
+                std::string bTxt = gitCnt > 99 ? "99+" : std::to_string(gitCnt);
+                int bw = std::max(16, renderer_.measureText(FontRole::UISmall, bTxt) + 7);
+                Rect badge(slot.right() - bw - 4, slot.bottom() - 18, bw, 15);
+                renderer_.drawRoundedRect(badge, 7, theme_.accent);
+                int tw = renderer_.measureText(FontRole::UISmall, bTxt);
+                renderer_.drawText(FontRole::UISmall, bTxt, badge.x + std::max(2, (badge.w - tw) / 2), badge.y, Color::hex(0xFFFFFF));
+            }
+        }
         hoverInfo(slot, activityLabels[i], activityShortcuts[i]);
     }
 
@@ -1258,19 +1525,36 @@ void Workbench::renderExplorerSidebar(const Rect& area) {
                 }
 
                 int indentX = row.x + 8 + (node->depth - 1) * 12;
+                GitFileState liveGit = (node->gitState == GitFileState::Ignored)
+                                           ? GitFileState::Ignored
+                                           : workspace_.getGitFileState(node->fullPath);
+                Color gitCol = theme_.textPrimary;
+                const char* gitBadge = nullptr;
+                if (liveGit == GitFileState::Modified)       { gitCol = theme_.gitModifiedFg;  gitBadge = "M"; }
+                else if (liveGit == GitFileState::Untracked) { gitCol = theme_.gitUntrackedFg; gitBadge = "U"; }
+                else if (liveGit == GitFileState::Added)     { gitCol = theme_.gitAddedFg;     gitBadge = "A"; }
+                else if (liveGit == GitFileState::Deleted)   { gitCol = theme_.errorFg;        gitBadge = "D"; }
+                else if (liveGit == GitFileState::Ignored)   { gitCol = theme_.gitIgnoredFg; }
+
+                int rightPad = gitBadge ? 24 : 8;
                 if (node->isDir) {
                     Icons::drawUiIcon(renderer_, node->expanded ? UiIcon::ChevronDown : UiIcon::ChevronRight,
                                       indentX, row.y + 4, 14, theme_.textMuted);
                     Icons::drawFolderIcon(renderer_, node->name, node->expanded, indentX + 15, row.y + 3, 16);
                     hoverInfo(Rect(indentX, row.y, 15, row.h), node->expanded ? "Collapse folder" : "Expand folder");
                     hoverInfo(Rect(indentX + 15, row.y, 16, row.h), node->fullPath);
-                    Color nameCol = (node->gitState == GitFileState::Ignored) ? theme_.gitIgnoredFg : theme_.textPrimary;
-                    renderer_.drawTextClipped(FontRole::UI, node->name, Rect(indentX + 35, row.y, row.right() - (indentX + 38), row.h), nameCol);
+                    renderer_.drawTextClipped(FontRole::UI, node->name, Rect(indentX + 35, row.y, std::max(20, row.right() - (indentX + 35) - rightPad), row.h), gitCol);
+                    if (gitBadge) {
+                        renderer_.drawCircleFilled(row.right() - 14, row.y + row.h / 2, 3, gitCol);
+                    }
                 } else {
                     Icons::drawFileIcon(renderer_, node->name, indentX + 14, row.y + 3, 16);
                     hoverInfo(Rect(indentX + 14, row.y, 16, row.h), node->fullPath);
-                    Color fc = isSel ? theme_.textBright : theme_.textPrimary;
-                    renderer_.drawTextClipped(FontRole::UI, node->name, Rect(indentX + 34, row.y, row.right() - (indentX + 38), row.h), fc);
+                    Color fc = (liveGit != GitFileState::Clean) ? gitCol : (isSel ? theme_.textBright : theme_.textPrimary);
+                    renderer_.drawTextClipped(FontRole::UI, node->name, Rect(indentX + 34, row.y, std::max(20, row.right() - (indentX + 34) - rightPad), row.h), fc);
+                    if (gitBadge) {
+                        renderer_.drawText(FontRole::UISmall, gitBadge, row.right() - 18, row.y + 4, gitCol);
+                    }
                 }
             }
             renderer_.popClip();
@@ -1397,16 +1681,174 @@ void Workbench::renderSearchSidebar(const Rect& area) {
 }
 
 void Workbench::renderSourceControlSidebar(const Rect& area) {
+    scmFileHits_.clear();
+    scmBranchHits_.clear();
+    rScmRefreshBtn_ = rScmCommitInput_ = rScmCommitBtn_ = rScmBranchHdr_ = rScmStageAllBtn_ = rScmUnstageAllBtn_ = {};
+
     renderer_.drawText(FontRole::UISmall, "SOURCE CONTROL", area.x + 14, area.y + 9, theme_.textMuted);
-    int y = area.y + 38;
-    std::string br = workspace_.gitBranch().empty() ? "No Git repository detected" : ("Branch: " + workspace_.gitBranch());
-    Icons::drawUiIcon(renderer_, UiIcon::GitBranch, area.x + 12, y, 16, theme_.accent);
-    hoverInfo(Rect(area.x + 12, y, 16, 16), "Current Git branch");
-    renderer_.drawText(FontRole::UIBold, br, area.x + 34, y, theme_.textBright);
-    y += 30;
-    renderer_.drawText(FontRole::UI, "Open Integrated Terminal (Ctrl+`)", area.x + 14, y, theme_.textMuted);
-    y += 20;
-    renderer_.drawText(FontRole::UI, "for full git status, diff & commit.", area.x + 14, y, theme_.textMuted);
+
+    // Refresh button in top-right header
+    rScmRefreshBtn_ = Rect(area.right() - 28, area.y + 5, 20, 20);
+    if (rScmRefreshBtn_.contains(mouseX_, mouseY_)) renderer_.drawRoundedRect(rScmRefreshBtn_, 3, theme_.hoverBg);
+    Icons::drawUiIcon(renderer_, UiIcon::SyncArrows, rScmRefreshBtn_.x + 3, rScmRefreshBtn_.y + 3, 14, theme_.textPrimary);
+    hoverInfo(rScmRefreshBtn_, "Refresh Git status");
+
+    GitSnapshot snap = workspace_.gitSnapshot();
+    if (!workspace_.hasFolder() || !snap.isRepo) {
+        int y = area.y + 40;
+        renderer_.drawTextClipped(FontRole::UI, workspace_.hasFolder() ? "No Git repository detected" : "No folder open",
+                                  Rect(area.x + 14, y, area.w - 28, 22), theme_.textMuted);
+        renderer_.drawTextClipped(FontRole::UISmall, "Open a Git project folder or run 'git init' in Terminal.",
+                                  Rect(area.x + 14, y + 26, area.w - 28, 18), theme_.textMuted);
+        return;
+    }
+
+    // Commit Message Input + [Commit] button (VS Code style)
+    int topY = area.y + 32;
+    rScmCommitInput_ = Rect(area.x + 10, topY, area.w - 20, 26);
+    bool cFoc = (focus_ == FocusTarget::GitCommitInput);
+    renderer_.drawRoundedRect(rScmCommitInput_, 4, theme_.inputBg, cFoc ? theme_.inputFocusBorder : theme_.inputBorder);
+    std::string cDisp = gitCommitMsg_.empty() ? "Message (Ctrl+Enter to commit)" : gitCommitMsg_;
+    renderer_.drawTextClipped(FontRole::UI, cDisp, Rect(rScmCommitInput_.x + 7, rScmCommitInput_.y, rScmCommitInput_.w - 14, rScmCommitInput_.h),
+                              gitCommitMsg_.empty() ? theme_.textMuted : theme_.textBright, false);
+
+    rScmCommitBtn_ = Rect(area.x + 10, rScmCommitInput_.bottom() + 6, area.w - 20, 26);
+    bool canCommit = !gitCommitMsg_.empty() && (!snap.staged.empty() || !snap.unstaged.empty());
+    Color cmBg = canCommit ? (rScmCommitBtn_.contains(mouseX_, mouseY_) ? theme_.accentHover : theme_.accent) : theme_.hoverBg;
+    renderer_.drawRoundedRect(rScmCommitBtn_, 4, cmBg);
+    std::string cmLbl = snap.staged.empty() ? "Commit (Stage changes first)" : ("Commit (" + std::to_string(snap.staged.size()) + " staged)");
+    if (!gitCommitMsg_.empty() && !snap.staged.empty()) cmLbl = "Commit";
+    int cmW = renderer_.measureText(FontRole::UIBold, cmLbl);
+    renderer_.drawTextClipped(FontRole::UIBold, cmLbl,
+                              Rect(rScmCommitBtn_.x + std::max(6, (rScmCommitBtn_.w - cmW) / 2), rScmCommitBtn_.y + 4, rScmCommitBtn_.w - 12, 18),
+                              canCommit ? Color::hex(0xFFFFFF) : theme_.textMuted);
+
+    // Scrollable Git Sections Body: Branch + Staged Changes + Changes
+    int bodyTop = rScmCommitBtn_.bottom() + 8;
+    std::string gitMsg = workspace_.gitLastStatusMessage();
+    if (!gitMsg.empty()) {
+        renderer_.drawTextClipped(FontRole::UISmall, gitMsg, Rect(area.x + 12, rScmCommitBtn_.bottom() + 4, area.w - 24, 16), theme_.textMuted);
+        bodyTop = rScmCommitBtn_.bottom() + 22;
+    }
+    Rect body(area.x, bodyTop, area.w - 1, std::max(0, area.bottom() - bodyTop));
+    renderer_.pushClip(body);
+
+    int baseY = body.y;
+    int y = baseY - scmScroll_;
+
+    // 1. Current Branch & Collapsible Branches Picker (read directly from .git/refs/heads)
+    rScmBranchHdr_ = Rect(body.x + 6, y, body.w - 12, 24);
+    if (rScmBranchHdr_.bottom() >= body.y && rScmBranchHdr_.y <= body.bottom()) {
+        if (rScmBranchHdr_.contains(mouseX_, mouseY_)) renderer_.drawRoundedRect(rScmBranchHdr_, 4, theme_.listHoverBg);
+        Icons::drawUiIcon(renderer_, scmBranchesExpanded_ ? UiIcon::ChevronDown : UiIcon::ChevronRight, rScmBranchHdr_.x + 2, rScmBranchHdr_.y + 5, 14, theme_.textMuted);
+        Icons::drawUiIcon(renderer_, UiIcon::GitBranch, rScmBranchHdr_.x + 18, rScmBranchHdr_.y + 5, 14, theme_.accent);
+        std::string bTitle = snap.branch + "  (" + std::to_string(snap.branches.size()) + ")";
+        renderer_.drawTextClipped(FontRole::UIBold, bTitle, Rect(rScmBranchHdr_.x + 36, rScmBranchHdr_.y + 2, rScmBranchHdr_.w - 40, 20), theme_.textBright);
+        hoverInfo(rScmBranchHdr_, "Click to view / switch local branches");
+    }
+    y += 26;
+
+    if (scmBranchesExpanded_) {
+        for (const std::string& b : snap.branches) {
+            Rect br(body.x + 14, y, body.w - 22, 22);
+            if (br.bottom() >= body.y && br.y <= body.bottom()) {
+                bool isCur = (b == snap.branch);
+                if (isCur) renderer_.drawRoundedRect(br, 3, theme_.listActiveSelectionBg);
+                else if (br.contains(mouseX_, mouseY_)) renderer_.drawRoundedRect(br, 3, theme_.listHoverBg);
+                Icons::drawUiIcon(renderer_, isCur ? UiIcon::Check : UiIcon::GitBranch, br.x + 6, br.y + 4, 13, isCur ? Color::hex(0x73C991) : theme_.textMuted);
+                renderer_.drawTextClipped(FontRole::UI, b, Rect(br.x + 24, br.y + 1, br.w - 28, 20), isCur ? theme_.textBright : theme_.textPrimary);
+                scmBranchHits_.push_back({br, b});
+            }
+            y += 23;
+        }
+        y += 4;
+    }
+
+    auto stateColor = [&](GitFileState st) -> Color {
+        if (st == GitFileState::Modified)  return theme_.gitModifiedFg;
+        if (st == GitFileState::Untracked) return theme_.gitUntrackedFg;
+        if (st == GitFileState::Added)     return theme_.gitAddedFg;
+        if (st == GitFileState::Deleted)   return theme_.errorFg;
+        return theme_.textPrimary;
+    };
+
+    auto drawChangeRow = [&](const GitChangeEntry& e) {
+        Rect row(body.x + 4, y, body.w - 10, 22);
+        if (row.bottom() >= body.y && row.y <= body.bottom()) {
+            bool hov = row.contains(mouseX_, mouseY_);
+            if (hov) renderer_.drawRoundedRect(row, 4, theme_.listHoverBg);
+            std::string fname = getFileName(e.relPath);
+            std::string dirHint = getParentPath(e.relPath);
+            Icons::drawFileIcon(renderer_, fname, row.x + 8, row.y + 3, 16);
+
+            Color sc = stateColor(e.state);
+            char badge[2] = {e.statusChar, '\0'};
+            renderer_.drawText(FontRole::UISmall, badge, row.right() - 16, row.y + 4, sc);
+
+            Rect actBtn(row.right() - 38, row.y + 2, 18, 18);
+            if (hov || actBtn.contains(mouseX_, mouseY_)) {
+                renderer_.drawRoundedRect(actBtn, 3, actBtn.contains(mouseX_, mouseY_) ? theme_.accent : theme_.hoverBg);
+                renderer_.drawText(FontRole::UIBold, e.staged ? "-" : "+", actBtn.x + 5, actBtn.y, Color::hex(0xFFFFFF));
+                hoverInfo(actBtn, e.staged ? "Unstage change" : "Stage change");
+            }
+
+            int maxNameW = std::max(30, actBtn.x - (row.x + 28) - 4);
+            std::string label = dirHint.empty() ? fname : (fname + "  " + dirHint);
+            renderer_.drawTextClipped(FontRole::UI, label, Rect(row.x + 28, row.y + 1, maxNameW, 20), sc);
+            hoverInfo(row, e.relPath);
+            scmFileHits_.push_back(ScmFileHit{row, actBtn, e.relPath, e.fullPath, e.staged});
+        }
+        y += 23;
+    };
+
+    // 2. Staged Changes Section
+    if (!snap.staged.empty()) {
+        Rect hdr(body.x + 6, y, body.w - 12, 22);
+        if (hdr.bottom() >= body.y && hdr.y <= body.bottom()) {
+            std::string sLbl = "STAGED CHANGES (" + std::to_string(snap.staged.size()) + ")";
+            renderer_.drawTextClipped(FontRole::UISmall, sLbl, Rect(hdr.x + 4, hdr.y + 3, hdr.w - 28, 16), theme_.textMuted);
+            rScmUnstageAllBtn_ = Rect(hdr.right() - 22, hdr.y + 2, 18, 18);
+            if (rScmUnstageAllBtn_.contains(mouseX_, mouseY_)) renderer_.drawRoundedRect(rScmUnstageAllBtn_, 3, theme_.hoverBg);
+            renderer_.drawText(FontRole::UIBold, "-", rScmUnstageAllBtn_.x + 5, rScmUnstageAllBtn_.y, theme_.textPrimary);
+            hoverInfo(rScmUnstageAllBtn_, "Unstage all changes");
+        }
+        y += 24;
+        for (const auto& e : snap.staged) drawChangeRow(e);
+        y += 6;
+    }
+
+    // 3. Unstaged / Untracked Changes Section
+    Rect chHdr(body.x + 6, y, body.w - 12, 22);
+    if (chHdr.bottom() >= body.y && chHdr.y <= body.bottom()) {
+        std::string cLbl = "CHANGES (" + std::to_string(snap.unstaged.size()) + ")";
+        renderer_.drawTextClipped(FontRole::UISmall, cLbl, Rect(chHdr.x + 4, chHdr.y + 3, chHdr.w - 28, 16), theme_.textMuted);
+        if (!snap.unstaged.empty()) {
+            rScmStageAllBtn_ = Rect(chHdr.right() - 22, chHdr.y + 2, 18, 18);
+            if (rScmStageAllBtn_.contains(mouseX_, mouseY_)) renderer_.drawRoundedRect(rScmStageAllBtn_, 3, theme_.hoverBg);
+            renderer_.drawText(FontRole::UIBold, "+", rScmStageAllBtn_.x + 5, rScmStageAllBtn_.y, theme_.textPrimary);
+            hoverInfo(rScmStageAllBtn_, "Stage all changes");
+        }
+    }
+    y += 24;
+
+    if (snap.unstaged.empty() && snap.staged.empty()) {
+        renderer_.drawTextClipped(FontRole::UISmall, "Working tree clean (no modified files).",
+                                  Rect(body.x + 12, y + 4, body.w - 24, 18), Color::hex(0x73C991));
+        y += 26;
+    } else {
+        for (const auto& e : snap.unstaged) drawChangeRow(e);
+    }
+
+    int totalH = (y + scmScroll_) - baseY + 14;
+    scmMaxScroll_ = std::max(0, totalH - body.h);
+    scmScroll_ = std::clamp(scmScroll_, 0, scmMaxScroll_);
+    if (scmMaxScroll_ > 0 && body.h > 40) {
+        int barH = std::max(24, body.h * body.h / std::max(1, totalH));
+        int barY = body.y + (body.h - barH) * scmScroll_ / scmMaxScroll_;
+        renderer_.drawRoundedRect(Rect(body.right() - 6, barY, 4, barH), 2, theme_.scrollbarSlider);
+    }
+
+    renderer_.popClip();
 }
 
 void Workbench::renderRunSidebar(const Rect& area) {
@@ -1421,23 +1863,309 @@ void Workbench::renderRunSidebar(const Rect& area) {
 }
 
 void Workbench::renderExtensionsSidebar(const Rect& area) {
-    renderer_.drawText(FontRole::UISmall, "EXTENSIONS & THEMES", area.x + 14, area.y + 9, theme_.textMuted);
-    int y = area.y + 36;
-    renderer_.drawText(FontRole::UIBold, "Built-in Color Themes (0 MB RAM):", area.x + 12, y, theme_.textBright);
-    y += 24;
+    extHits_.clear();
+    renderer_.drawText(FontRole::UISmall, "EXTENSIONS", area.x + 14, area.y + 9, theme_.textMuted);
 
-    const char* themeNames[3] = {"Dark Modern (Default)", "Dark+ (Classic VS Code)", "Light Modern"};
-    for (int i = 0; i < 3; ++i) {
-        Rect r(area.x + 10, y, area.w - 20, 26);
-        bool sel = (themeIndex_ == i);
-        renderer_.drawRoundedRect(r, 4, sel ? theme_.listActiveSelectionBg : (r.contains(mouseX_, mouseY_) ? theme_.listHoverBg : theme_.inputBg), theme_.border);
-        renderer_.drawTextClipped(FontRole::UI, themeNames[i], r.inset(6), sel ? theme_.textBright : theme_.textPrimary);
-        y += 32;
+    // Local .vsix sideload button (always routes through security scan + Trust Modal)
+    rExtVsixBtn_ = Rect(area.right() - 56, area.y + 5, 46, 20);
+    renderer_.drawRoundedRect(rExtVsixBtn_, 3, rExtVsixBtn_.contains(mouseX_, mouseY_) ? theme_.accent : theme_.hoverBg, theme_.border);
+    renderer_.drawTextClipped(FontRole::UISmall, "+VSIX", rExtVsixBtn_.inset(2), theme_.textBright);
+    hoverInfo(rExtVsixBtn_, "Install local .vsix package (inspected before install)");
+
+    // OpenVSX Live Search Input
+    rExtSearchBox_ = Rect(area.x + 10, area.y + 32, area.w - 20, 26);
+    bool sFoc = (focus_ == FocusTarget::ExtensionsSearchInput);
+    renderer_.drawRoundedRect(rExtSearchBox_, 4, theme_.inputBg, sFoc ? theme_.inputFocusBorder : theme_.inputBorder);
+    std::string dispQ = extSearchQuery_.empty() ? "Search Extensions in Marketplace" : extSearchQuery_;
+    renderer_.drawTextClipped(FontRole::UI, dispQ, Rect(rExtSearchBox_.x + 7, rExtSearchBox_.y, rExtSearchBox_.w - 14, rExtSearchBox_.h),
+                              extSearchQuery_.empty() ? theme_.textMuted : theme_.textBright, false);
+
+    // 3 Sub-tabs: Marketplace | Installed | Themes
+    int tabY = area.y + 64;
+    int tabW = std::max(40, (area.w - 24) / 3);
+    rExtTabMarket_ = Rect(area.x + 10, tabY, tabW, 22);
+    rExtTabInst_   = Rect(area.x + 12 + tabW, tabY, tabW, 22);
+    rExtTabThemes_ = Rect(area.x + 14 + tabW * 2, tabY, area.w - 24 - tabW * 2, 22);
+
+    auto instList = extensions_.installedSnapshot();
+    auto drawSubTab = [&](const Rect& r, const std::string& lbl, bool act) {
+        renderer_.drawRoundedRect(r, 3, act ? theme_.listActiveSelectionBg : (r.contains(mouseX_, mouseY_) ? theme_.hoverBg : theme_.sideBarBg));
+        renderer_.drawTextClipped(FontRole::UISmall, lbl, r.inset(3), act ? theme_.textBright : theme_.textMuted);
+        if (act) renderer_.drawRect(Rect(r.x + 4, r.bottom() - 2, r.w - 8, 2), theme_.accent);
+    };
+    drawSubTab(rExtTabMarket_, "Market", extViewTab_ == 0);
+    drawSubTab(rExtTabInst_, "Inst(" + std::to_string(instList.size()) + ")", extViewTab_ == 1);
+    drawSubTab(rExtTabThemes_, "Themes", extViewTab_ == 2);
+
+    // Status line
+    std::string stMsg = extensions_.statusMessage();
+    if (stMsg.empty()) stMsg = "Safe Mode: Themes & Snippets (0 MB RAM)";
+    renderer_.drawTextClipped(FontRole::UISmall, stMsg, Rect(area.x + 10, tabY + 26, area.w - 20, 18), theme_.textMuted);
+
+    Rect listArea(area.x, tabY + 46, area.w - 1, std::max(0, area.bottom() - (tabY + 46)));
+    renderer_.pushClip(listArea);
+
+    auto fmtDownloads = [](uint64_t n) -> std::string {
+        char b[32];
+        if (n >= 1000000ULL) std::snprintf(b, sizeof(b), "%.1fM", static_cast<double>(n) / 1e6);
+        else if (n >= 1000ULL) std::snprintf(b, sizeof(b), "%.1fK", static_cast<double>(n) / 1e3);
+        else std::snprintf(b, sizeof(b), "%u", static_cast<unsigned>(n));
+        return b;
+    };
+
+    auto extBadgeColor = [](const std::string& id) -> Color {
+        static const uint32_t kPal[8] = {
+            0x2563EB, 0x7C3AED, 0x059669, 0xD97706, 0xDC2626, 0x0891B2, 0x4F46E5, 0xDB2777
+        };
+        return Color::hex(kPal[fnv1aBytes(fnv1aInit(), id.data(), id.size()) % 8]);
+    };
+
+    if (extViewTab_ == 0) {
+        // VS Code-style flat Marketplace list (clean rows, left icon tile, right Install pill)
+        auto results = extensions_.searchResultsSnapshot();
+        int rowH = 68;
+        int maxScroll = std::max(0, static_cast<int>(results.size()) * rowH - listArea.h);
+        extScroll_ = std::clamp(extScroll_, 0, maxScroll);
+        int y = listArea.y - extScroll_;
+
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& m = results[i];
+            Rect row(area.x, y, area.w - 1, rowH);
+            if (row.bottom() >= listArea.y && row.y <= listArea.bottom()) {
+                bool installed = extensions_.isInstalled(m.id);
+                bool isViewing = activeTab() && activeTab()->mode == TabContentMode::ExtensionDetail &&
+                                 toLowerAscii(activeTab()->extItem.id) == toLowerAscii(m.id);
+                if (isViewing) {
+                    renderer_.drawRect(row, theme_.listActiveSelectionBg);
+                    renderer_.drawRect(Rect(row.x, row.y, 2, row.h), theme_.accent);
+                } else if (row.contains(mouseX_, mouseY_)) {
+                    renderer_.drawRect(row, theme_.listHoverBg);
+                }
+                renderer_.drawLine(row.x + 10, row.bottom() - 1, row.right() - 10, row.bottom() - 1, theme_.border.withAlpha(90));
+
+                // Left 34x34 colored extension tile
+                Color bc = extBadgeColor(m.id);
+                Rect ico(row.x + 10, row.y + 16, 34, 34);
+                renderer_.drawRoundedRect(ico, 6, bc.withAlpha(45), bc.withAlpha(170));
+                Icons::drawUiIcon(renderer_, UiIcon::Extensions, ico.x + 8, ico.y + 8, 18, bc);
+
+                int tx = ico.right() + 10;
+                int tw = std::max(40, row.right() - tx - 10);
+
+                // Line 1: Display Name + right-aligned download count
+                std::string dlStr = fmtDownloads(m.downloadCount);
+                int dlW = renderer_.measureText(FontRole::UISmall, dlStr) + 6;
+                renderer_.drawTextClipped(FontRole::UIBold, m.displayName, Rect(tx, row.y + 6, std::max(20, tw - dlW), 20), theme_.textBright);
+                renderer_.drawText(FontRole::UISmall, dlStr, row.right() - 10 - dlW + 6, row.y + 8, theme_.textMuted);
+
+                // Line 2: 1-line description
+                renderer_.drawTextClipped(FontRole::UISmall, m.description, Rect(tx, row.y + 26, tw, 18), theme_.textMuted);
+
+                // Line 3: Publisher + compatibility indicator + bottom-right Install pill
+                Rect actBtn(row.right() - 62, row.y + 45, 52, 18);
+                Color btnBg = installed ? theme_.hoverBg :
+                              (m.risk == RiskLevel::HighRisk ? Color::hex(0xA1260D) : theme_.accent);
+                renderer_.drawRoundedRect(actBtn, 3, btnBg);
+                const char* bLbl = installed ? "Added" : "Install";
+                int bLblW = renderer_.measureText(FontRole::UISmall, bLbl);
+                renderer_.drawText(FontRole::UISmall, bLbl, actBtn.x + std::max(3, (actBtn.w - bLblW) / 2), actBtn.y + 1, Color::hex(0xFFFFFF));
+
+                Color dotCol = m.risk == RiskLevel::HighRisk ? theme_.errorFg :
+                               (m.likelyDeclarative ? Color::hex(0x73C991) : theme_.warningFg);
+                renderer_.drawCircleFilled(tx + 4, row.y + 54, 3, dotCol);
+                std::string pubTxt = m.publisher + (m.likelyDeclarative ? "" : " (JS)");
+                renderer_.drawTextClipped(FontRole::UISmall, pubTxt, Rect(tx + 12, row.y + 45, std::max(20, actBtn.x - tx - 16), 18), theme_.textPrimary);
+
+                extHits_.push_back(ExtCardHit{row, actBtn, Rect{}, m.id, "", static_cast<int>(i)});
+            }
+            y += rowH;
+        }
+    } else if (extViewTab_ == 1) {
+        // Installed Extensions View (clean VS Code rows)
+        if (instList.empty()) {
+            renderer_.drawTextClipped(FontRole::UI, "No extensions installed yet.", Rect(area.x + 14, listArea.y + 14, area.w - 28, 22), theme_.textMuted);
+            renderer_.drawTextClipped(FontRole::UISmall, "Click any Theme in Market or use +VSIX.", Rect(area.x + 14, listArea.y + 38, area.w - 28, 18), theme_.textMuted);
+        } else {
+            int rowH = 68;
+            int maxScroll = std::max(0, static_cast<int>(instList.size()) * rowH - listArea.h);
+            extScroll_ = std::clamp(extScroll_, 0, maxScroll);
+            int y = listArea.y - extScroll_;
+            for (const auto& e : instList) {
+                Rect row(area.x, y, area.w - 1, rowH);
+                if (row.bottom() >= listArea.y && row.y <= listArea.bottom()) {
+                    bool isViewing = activeTab() && activeTab()->mode == TabContentMode::ExtensionDetail &&
+                                     toLowerAscii(activeTab()->extItem.id) == toLowerAscii(e.id);
+                    if (isViewing) {
+                        renderer_.drawRect(row, theme_.listActiveSelectionBg);
+                        renderer_.drawRect(Rect(row.x, row.y, 2, row.h), theme_.accent);
+                    } else if (row.contains(mouseX_, mouseY_)) {
+                        renderer_.drawRect(row, theme_.listHoverBg);
+                    }
+                    renderer_.drawLine(row.x + 10, row.bottom() - 1, row.right() - 10, row.bottom() - 1, theme_.border.withAlpha(90));
+
+                    Color bc = extBadgeColor(e.id);
+                    Rect ico(row.x + 10, row.y + 16, 34, 34);
+                    renderer_.drawRoundedRect(ico, 6, bc.withAlpha(45), bc.withAlpha(170));
+                    Icons::drawUiIcon(renderer_, UiIcon::Extensions, ico.x + 8, ico.y + 8, 18, bc);
+
+                    int tx = ico.right() + 10;
+                    int tw = std::max(40, row.right() - tx - 10);
+
+                    renderer_.drawTextClipped(FontRole::UIBold, e.displayName, Rect(tx, row.y + 6, tw, 20), theme_.textBright);
+
+                    std::string meta = e.publisher + " v" + e.version + "  |  " +
+                                       std::to_string(e.themes.size()) + "T / " + std::to_string(e.snippetCount) + "S";
+                    renderer_.drawTextClipped(FontRole::UISmall, meta, Rect(tx, row.y + 26, tw, 18), theme_.textMuted);
+
+                    Rect uninstBtn(row.right() - 62, row.y + 45, 52, 18);
+                    renderer_.drawRoundedRect(uninstBtn, 3, Color::hex(0x6E2020));
+                    int rmW = renderer_.measureText(FontRole::UISmall, "Remove");
+                    renderer_.drawText(FontRole::UISmall, "Remove", uninstBtn.x + std::max(2, (uninstBtn.w - rmW) / 2), uninstBtn.y + 1, Color::hex(0xFFFFFF));
+
+                    Rect applyBtn{};
+                    std::string firstThemePath;
+                    if (!e.themes.empty()) {
+                        firstThemePath = e.themes[0].jsonPath;
+                        applyBtn = Rect(tx, row.y + 45, 86, 18);
+                        renderer_.drawRoundedRect(applyBtn, 3, theme_.accent);
+                        renderer_.drawText(FontRole::UISmall, "Apply Theme", applyBtn.x + 6, applyBtn.y + 1, Color::hex(0xFFFFFF));
+                    } else {
+                        std::string st = e.hasBlockedJsCode ? "JS blocked (Safe)" : "Installed";
+                        renderer_.drawTextClipped(FontRole::UISmall, st, Rect(tx, row.y + 45, std::max(20, uninstBtn.x - tx - 6), 18), theme_.warningFg);
+                    }
+                    extHits_.push_back(ExtCardHit{row, uninstBtn, applyBtn, e.id, firstThemePath, -1});
+                }
+                y += rowH;
+            }
+        }
+    } else {
+        // Themes View (Built-in + Installed VSIX Themes + Import JSON)
+        auto extThemes = extensions_.allInstalledThemes();
+        int totalH = 26 + 3 * 30 + (extThemes.empty() ? 0 : 26 + static_cast<int>(extThemes.size()) * 30) + 46;
+        int maxScroll = std::max(0, totalH - listArea.h);
+        extScroll_ = std::clamp(extScroll_, 0, maxScroll);
+        int y = listArea.y + 6 - extScroll_;
+        renderer_.drawText(FontRole::UISmall, "Built-in Themes (0 MB RAM):", area.x + 12, y, theme_.textMuted);
+        y += 20;
+        const char* themeNames[3] = {"Dark Modern (Default)", "Dark+ (Classic VS Code)", "Light Modern"};
+        for (int i = 0; i < 3; ++i) {
+            Rect r(area.x + 10, y, area.w - 20, 26);
+            if (r.bottom() >= listArea.y && r.y <= listArea.bottom()) {
+                bool sel = (themeIndex_ == i);
+                renderer_.drawRoundedRect(r, 4, sel ? theme_.listActiveSelectionBg : (r.contains(mouseX_, mouseY_) ? theme_.listHoverBg : theme_.inputBg), theme_.border);
+                renderer_.drawTextClipped(FontRole::UI, themeNames[i], r.inset(6), sel ? theme_.textBright : theme_.textPrimary);
+                extHits_.push_back(ExtCardHit{r, r, Rect{}, "__builtin_theme__", std::to_string(i), -1});
+            }
+            y += 30;
+        }
+
+        if (!extThemes.empty()) {
+            y += 6;
+            renderer_.drawText(FontRole::UISmall, "Installed Extension Themes:", area.x + 12, y, theme_.textMuted);
+            y += 20;
+            for (const auto& t : extThemes) {
+                Rect r(area.x + 10, y, area.w - 20, 26);
+                if (r.bottom() >= listArea.y && r.y <= listArea.bottom()) {
+                    bool sel = (theme_.name == t.label);
+                    renderer_.drawRoundedRect(r, 4, sel ? theme_.listActiveSelectionBg : (r.contains(mouseX_, mouseY_) ? theme_.listHoverBg : theme_.inputBg), theme_.border);
+                    renderer_.drawTextClipped(FontRole::UI, t.label, r.inset(6), sel ? theme_.textBright : theme_.textPrimary);
+                    extHits_.push_back(ExtCardHit{r, r, Rect{}, "__ext_theme__", t.jsonPath, -1, t.extensionId});
+                }
+                y += 30;
+            }
+        }
+
+        Rect importBtn(area.x + 10, y + 8, area.w - 20, 28);
+        if (importBtn.bottom() >= listArea.y && importBtn.y <= listArea.bottom()) {
+            renderer_.drawRoundedRect(importBtn, 4, theme_.accent);
+            renderer_.drawTextClipped(FontRole::UI, "Import VS Code Theme (.json)", importBtn.inset(6), Color::hex(0xFFFFFF));
+            extHits_.push_back(ExtCardHit{importBtn, importBtn, Rect{}, "__import_json__", "", -1});
+        }
     }
 
-    Rect importBtn(area.x + 10, y + 6, area.w - 20, 28);
-    renderer_.drawRoundedRect(importBtn, 4, theme_.accent);
-    renderer_.drawTextClipped(FontRole::UI, "Import VS Code Theme (.json)", importBtn.inset(6), Color::hex(0xFFFFFF));
+    renderer_.popClip();
+}
+
+void Workbench::renderPublisherTrustModal() {
+    int W = renderer_.width();
+    int H = renderer_.height();
+    // Dimmed security backdrop
+    renderer_.drawRect(Rect(0, 0, W, H), Color(0, 0, 0, 165));
+
+    int boxW = std::min(540, W - 40);
+    int warnRows = static_cast<int>(std::min<size_t>(pendingTrustItem_.warnings.size(), 4));
+    int boxH = 290 + warnRows * 20;
+    rTrustModalBox_ = Rect((W - boxW) / 2, std::max(24, (H - boxH) / 2), boxW, boxH);
+
+    Color borderCol = pendingTrustItem_.risk == RiskLevel::HighRisk ? theme_.errorFg :
+                      (pendingTrustItem_.risk == RiskLevel::Caution ? theme_.warningFg : theme_.accent);
+    renderer_.drawRoundedRect(rTrustModalBox_, 8, theme_.menuBg, borderCol);
+
+    int x = rTrustModalBox_.x + 18;
+    int y = rTrustModalBox_.y + 16;
+    int cw = rTrustModalBox_.w - 36;
+
+    renderer_.drawTextClipped(FontRole::UIBold, "Verify Publisher Before Downloading", Rect(x, y, cw, 22), theme_.textBright);
+    y += 28;
+
+    // Prominent Security Banner
+    Color bannerBg = pendingTrustItem_.risk == RiskLevel::HighRisk ? Color(161, 38, 13, 210) :
+                     (pendingTrustItem_.risk == RiskLevel::Caution ? Color(140, 100, 10, 190) : Color(25, 110, 75, 180));
+    std::string bannerTxt = pendingTrustItem_.risk == RiskLevel::HighRisk
+                                ? "HIGH RISK: Possible Fake / Typosquat Publisher or Binary Payload!"
+                                : (pendingTrustItem_.verifiedPublisher
+                                       ? "Verified Publisher on OpenVSX Registry"
+                                       : "CAUTION: Unverified Publisher - Verify Source Before Installing");
+    Rect banner(x, y, cw, 28);
+    renderer_.drawRoundedRect(banner, 5, bannerBg);
+    renderer_.drawTextClipped(FontRole::UIBold, bannerTxt, banner.inset(6), Color::hex(0xFFFFFF));
+    y += 38;
+
+    // Extension Metadata Table
+    renderer_.drawTextClipped(FontRole::UIBold, "Extension:  " + pendingTrustItem_.displayName + " (" + pendingTrustItem_.id + ")", Rect(x, y, cw, 20), theme_.textBright);
+    y += 22;
+    std::string pubLine = "Publisher:  " + pendingTrustItem_.publisher + "   |   Version: " + pendingTrustItem_.version;
+    if (!pendingTrustItem_.isLocalVsix) pubLine += "   |   Downloads: " + std::to_string(pendingTrustItem_.downloadCount);
+    renderer_.drawTextClipped(FontRole::UI, pubLine, Rect(x, y, cw, 20), theme_.textPrimary);
+    y += 24;
+
+    // Repository Inspection Link
+    rTrustRepoBtn_ = Rect(x, y, cw, 22);
+    renderer_.drawTextClipped(FontRole::UISmall, "Source: " + pendingTrustItem_.repoUrl + "  [Click to Inspect]", rTrustRepoBtn_, theme_.infoFg);
+    y += 26;
+
+    // Explicit Warnings List
+    for (int i = 0; i < warnRows; ++i) {
+        Color wc = (pendingTrustItem_.risk == RiskLevel::HighRisk) ? theme_.errorFg : theme_.warningFg;
+        renderer_.drawTextClipped(FontRole::UISmall, "! " + pendingTrustItem_.warnings[static_cast<size_t>(i)], Rect(x, y, cw, 18), wc);
+        y += 20;
+    }
+
+    y += 6;
+    Rect safeBox(x, y, cw, 34);
+    renderer_.drawRoundedRect(safeBox, 4, theme_.inputBg, theme_.border);
+    renderer_.drawTextClipped(FontRole::UISmall, "Tiny VS Safe Mode: Loads Themes & Snippets natively (~0 MB RAM).", Rect(safeBox.x + 8, safeBox.y + 3, safeBox.w - 16, 14), Color::hex(0x73C991));
+    renderer_.drawTextClipped(FontRole::UISmall, "Node.js scripts, postinstall hooks, and .exe/.bat files are NEVER executed.", Rect(safeBox.x + 8, safeBox.y + 18, safeBox.w - 16, 14), theme_.textMuted);
+    y += 44;
+
+    // Remember Publisher Checkbox (unchecked by default for maximum safety)
+    rTrustRememberBox_ = Rect(x, y, cw, 22);
+    Rect chk(x, y + 3, 15, 15);
+    renderer_.drawRoundedRect(chk, 3, trustRememberPublisher_ ? theme_.accent : theme_.inputBg, theme_.inputBorder);
+    if (trustRememberPublisher_) Icons::drawUiIcon(renderer_, UiIcon::Check, chk.x + 1, chk.y + 1, 13, Color::hex(0xFFFFFF));
+    renderer_.drawTextClipped(FontRole::UI, "Remember trusted publisher '" + pendingTrustItem_.publisher + "'", Rect(x + 22, y, cw - 22, 22), theme_.textPrimary);
+
+    // Bottom Action Buttons: [Cancel] & [I Trust This Publisher & Install]
+    int btnY = rTrustModalBox_.bottom() - 42;
+    rTrustCancelBtn_  = Rect(rTrustModalBox_.x + 18, btnY, 100, 30);
+    rTrustConfirmBtn_ = Rect(rTrustModalBox_.right() - 252, btnY, 234, 30);
+
+    renderer_.drawRoundedRect(rTrustCancelBtn_, 5, rTrustCancelBtn_.contains(mouseX_, mouseY_) ? theme_.hoverBg : theme_.inputBg, theme_.border);
+    renderer_.drawTextClipped(FontRole::UI, "Cancel", Rect(rTrustCancelBtn_.x + 26, rTrustCancelBtn_.y, 60, rTrustCancelBtn_.h), theme_.textPrimary);
+
+    Color confBg = (pendingTrustItem_.risk == RiskLevel::HighRisk) ? Color::hex(0xB71C1C) : theme_.accent;
+    renderer_.drawRoundedRect(rTrustConfirmBtn_, 5, rTrustConfirmBtn_.contains(mouseX_, mouseY_) ? theme_.accentHover : confBg);
+    renderer_.drawTextClipped(FontRole::UIBold, "I Trust This Publisher & Install", rTrustConfirmBtn_.inset(6), Color::hex(0xFFFFFF));
 }
 
 // ============================================================================
@@ -1566,7 +2294,11 @@ void Workbench::renderSingleEditorPane(EditorPane& pane, const Rect& paneRect, E
         if (selected) renderer_.drawRect(Rect(tr.x, tr.y, tr.w, 2), hasFocus ? theme_.tabActiveTopBorder : theme_.border);
 
         const std::string label = item.doc->displayName();
-        Icons::drawFileIcon(renderer_, label, tr.x + 10, tr.y + 10, 16);
+        if (item.mode == TabContentMode::ExtensionDetail) {
+            Icons::drawUiIcon(renderer_, UiIcon::Extensions, tr.x + 10, tr.y + 10, 16, theme_.accent);
+        } else {
+            Icons::drawFileIcon(renderer_, label, tr.x + 10, tr.y + 10, 16);
+        }
         hoverInfo(tr, item.doc->filePath().empty() ? std::string_view(label) : std::string_view(item.doc->filePath()));
         renderer_.drawTextClipped(FontRole::UI, label, Rect(tr.x + 31, tr.y, tr.w - 58, tr.h),
                                   selected ? theme_.textBright : theme_.textMuted);
@@ -1592,23 +2324,28 @@ void Workbench::renderSingleEditorPane(EditorPane& pane, const Rect& paneRect, E
     hoverInfo(pane.splitButton, splitEditorRight_ ? "Close split editor" : "Split editor right", "Ctrl+\\");
     hoverInfo(pane.previewButton, tab->mode == TabContentMode::MarkdownPreview ? "Close Markdown preview" : "Open Markdown preview", "Ctrl+Shift+V");
 
-    Rect breadcrumb(paneRect.x, tabStrip.bottom(), paneRect.w, 25);
-    renderer_.drawRect(breadcrumb, theme_.breadcrumbBg);
-    renderer_.drawRect(Rect(breadcrumb.x, breadcrumb.bottom() - 1, breadcrumb.w, 1), theme_.border);
-    std::string rel = tab->doc->filePath().empty() ? tab->doc->displayName() : workspace_.toRelativePath(tab->doc->filePath());
-    std::string trail;
-    for (char ch : rel) {
-        if (ch == '/' || ch == '\\') trail += "  /  ";
-        else trail += ch;
+    int contentTop = tabStrip.bottom();
+    if (tab->mode != TabContentMode::ExtensionDetail) {
+        Rect breadcrumb(paneRect.x, tabStrip.bottom(), paneRect.w, 25);
+        renderer_.drawRect(breadcrumb, theme_.breadcrumbBg);
+        renderer_.drawRect(Rect(breadcrumb.x, breadcrumb.bottom() - 1, breadcrumb.w, 1), theme_.border);
+        std::string rel = tab->doc->filePath().empty() ? tab->doc->displayName() : workspace_.toRelativePath(tab->doc->filePath());
+        std::string trail;
+        for (char ch : rel) {
+            if (ch == '/' || ch == '\\') trail += "  /  ";
+            else trail += ch;
+        }
+        Icons::drawFileIcon(renderer_, tab->doc->displayName(), breadcrumb.x + 11, breadcrumb.y + 5, 15);
+        hoverInfo(breadcrumb, tab->doc->filePath().empty() ? std::string_view(trail) : std::string_view(tab->doc->filePath()));
+        renderer_.drawTextClipped(FontRole::UI, trail, Rect(breadcrumb.x + 33, breadcrumb.y, breadcrumb.w - 41, breadcrumb.h), theme_.textMuted);
+        contentTop = breadcrumb.bottom();
     }
-    Icons::drawFileIcon(renderer_, tab->doc->displayName(), breadcrumb.x + 11, breadcrumb.y + 5, 15);
-    hoverInfo(breadcrumb, tab->doc->filePath().empty() ? std::string_view(trail) : std::string_view(tab->doc->filePath()));
-    renderer_.drawTextClipped(FontRole::UI, trail, Rect(breadcrumb.x + 33, breadcrumb.y, breadcrumb.w - 41, breadcrumb.h), theme_.textMuted);
 
-    Rect content(paneRect.x, breadcrumb.bottom(), paneRect.w, paneRect.bottom() - breadcrumb.bottom());
+    Rect content(paneRect.x, contentTop, paneRect.w, paneRect.bottom() - contentTop);
     if (!content.isEmpty()) {
         if (tab->mode == TabContentMode::ImagePreview) renderImageSurface(content, *tab);
         else if (tab->mode == TabContentMode::MarkdownPreview) renderMarkdownSurface(content, *tab, tab->views[&pane == &editorPanes_[1]].topLine);
+        else if (tab->mode == TabContentMode::ExtensionDetail) renderExtensionDetailSurface(content, *tab);
         else renderCodeSurface(pane, content, *tab, hasFocus);
     }
     renderer_.popClip();
@@ -1939,6 +2676,528 @@ void Workbench::renderMarkdownSurface(const Rect& area, EditorTab& tab, int scro
     renderer_.popClip();
 }
 
+void Workbench::renderExtensionDetailSurface(const Rect& area, EditorTab& tab) {
+    renderer_.drawRect(area, theme_.editorBg);
+    renderer_.pushClip(area);
+
+    tab.extInstallBtn = tab.extApplyThemeBtn = tab.extOpenFolderBtn = tab.extRepoBtn = tab.extLicenseBtn = tab.extMarketBtn = {};
+    tab.extSubTabDetails = tab.extSubTabFeatures = tab.extSubTabChangelog = {};
+    tab.extThemeApplyHits.clear();
+
+    ExtensionDetails det = extensions_.getExtensionDetails(tab.extItem.id);
+    MarketplaceItem item = det.loaded && !det.item.id.empty() ? det.item : tab.extItem;
+    InstalledExtension inst;
+    bool isInst = extensions_.findInstalled(item.id, inst);
+
+    auto formatCommas = [](uint64_t n) -> std::string {
+        std::string s = std::to_string(n);
+        std::string out;
+        int cnt = 0;
+        for (int i = static_cast<int>(s.size()) - 1; i >= 0; --i) {
+            if (cnt > 0 && cnt % 3 == 0) out.push_back(',');
+            out.push_back(s[static_cast<size_t>(i)]);
+            ++cnt;
+        }
+        std::reverse(out.begin(), out.end());
+        return out;
+    };
+
+    // ------------------------------------------------------------------------
+    // 1. Top Hero Header (Matches VS Code Extension: <Name> Detail Header)
+    // ------------------------------------------------------------------------
+    int heroH = 128;
+    Rect hero(area.x, area.y, area.w, heroH);
+    renderer_.drawRect(hero, theme_.editorBg);
+
+    // Deterministic tasteful tile color per publisher
+    static const uint32_t kBadgePalette[8] = {
+        0x2563EB, 0x7C3AED, 0x059669, 0xD97706, 0xDC2626, 0x0891B2, 0x4F46E5, 0xDB2777
+    };
+    uint64_t hPub = fnv1aBytes(fnv1aInit(), item.id.data(), item.id.size());
+    Color badgeCol = Color::hex(kBadgePalette[hPub % 8]);
+    Rect iconBox(hero.x + 28, hero.y + 22, 76, 76);
+    renderer_.drawRoundedRect(iconBox, 10, badgeCol.withAlpha(42), badgeCol);
+    Icons::drawUiIcon(renderer_, UiIcon::Extensions, iconBox.x + 18, iconBox.y + 18, 40, badgeCol);
+
+    int hx = iconBox.right() + 20;
+    int hw = std::max(120, hero.right() - hx - 20);
+
+    // Display Name
+    renderer_.drawTextClipped(FontRole::UIBold, item.displayName, Rect(hx, hero.y + 18, hw, 24), theme_.textBright);
+
+    // Publisher | Downloads | Verification Badge
+    Color vCol = item.risk == RiskLevel::HighRisk ? theme_.errorFg :
+                 (item.verifiedPublisher ? Color::hex(0x4EC9B0) : theme_.warningFg);
+    std::string vTxt = item.risk == RiskLevel::HighRisk ? "[!HIGH RISK]" :
+                       (item.verifiedPublisher ? "[Verified]" : "[Unverified]");
+    renderer_.drawText(FontRole::UISmall, vTxt, hx, hero.y + 44, vCol);
+    int vW = renderer_.measureText(FontRole::UISmall, vTxt) + 8;
+
+    std::string metaRow = item.publisher;
+    if (item.downloadCount > 0) metaRow += "   |   " + formatCommas(item.downloadCount) + " downloads";
+    if (!item.version.empty())  metaRow += "   |   v" + item.version;
+    renderer_.drawTextClipped(FontRole::UI, metaRow, Rect(hx + vW, hero.y + 42, std::max(40, hw - vW), 18), theme_.textMuted);
+
+    // Short description
+    std::string desc = item.description.empty() ? "VS Code / OpenVSX Extension" : item.description;
+    renderer_.drawTextClipped(FontRole::UI, desc, Rect(hx, hero.y + 64, hw, 22), theme_.textPrimary);
+
+    // Action Buttons Row: [Install] or [Uninstall] + [Apply Theme] + [Open Folder]
+    int bx = hx;
+    int by = hero.y + 92;
+    auto drawBtn = [&](Rect& r, int w, const char* lbl, Color bg, Color fg, Color border = Color(0, 0, 0, 0)) {
+        r = Rect(bx, by, w, 26);
+        if (border.a > 0) renderer_.drawRoundedRect(r, 4, bg, border);
+        else renderer_.drawRoundedRect(r, 4, bg);
+        int lw = renderer_.measureText(FontRole::UIBold, lbl);
+        renderer_.drawText(FontRole::UIBold, lbl, r.x + std::max(6, (r.w - lw) / 2), r.y + 4, fg);
+        bx += w + 8;
+    };
+
+    if (isInst) {
+        Color unBg = Rect(bx, by, 96, 26).contains(mouseX_, mouseY_) ? Color::hex(0x8C2323) : Color::hex(0x6E2020);
+        drawBtn(tab.extInstallBtn, 96, "Uninstall", unBg, Color::hex(0xFFFFFF));
+
+        if (!inst.themes.empty()) {
+            Color apBg = Rect(bx, by, 114, 26).contains(mouseX_, mouseY_) ? theme_.accentHover : theme_.accent;
+            drawBtn(tab.extApplyThemeBtn, 114, "Apply Theme", apBg, Color::hex(0xFFFFFF));
+        }
+
+        Color ofBg = Rect(bx, by, 108, 26).contains(mouseX_, mouseY_) ? theme_.hoverBg : theme_.inputBg;
+        drawBtn(tab.extOpenFolderBtn, 108, "Open Folder", ofBg, theme_.textPrimary, theme_.border);
+        hoverInfo(tab.extOpenFolderBtn, inst.installDir);
+    } else {
+        Color instBg = (item.risk == RiskLevel::HighRisk) ? Color::hex(0xA1260D) : theme_.accent;
+        if (Rect(bx, by, 88, 26).contains(mouseX_, mouseY_)) instBg = theme_.accentHover;
+        drawBtn(tab.extInstallBtn, 88, "Install", instBg, Color::hex(0xFFFFFF));
+        hoverInfo(tab.extInstallBtn, "Opens 'Verify Publisher' security review before downloading");
+    }
+
+    // Compatibility Notice Strip inside Hero (honest & crystal clear!)
+    int bannerY = hero.bottom();
+    int bannerH = 26;
+    bool nativeOk = item.likelyDeclarative || (isInst && (!inst.themes.empty() || inst.snippetCount > 0));
+    Rect compatBar(area.x + 28, bannerY, std::max(120, area.w - 56), bannerH);
+    Color cFill = nativeOk ? Color(34, 139, 88, 42) : Color(190, 128, 16, 38);
+    Color cBdr  = nativeOk ? Color::hex(0x2E7D5B) : Color::hex(0x8C6414);
+    Color cFg   = nativeOk ? Color::hex(0x73C991) : theme_.warningFg;
+    renderer_.drawRoundedRect(compatBar, 4, cFill, cBdr);
+    std::string compatMsg = nativeOk
+                                ? "Native Tiny VS Extension: Runs natively in C++ with 0 MB extra RAM (Themes / Snippets)."
+                                : "VS Code JS/Webview Extension: Tiny VS blocks Node.js code to keep RAM at ~13 MB (Themes & Snippets run natively).";
+    renderer_.drawTextClipped(FontRole::UISmall, compatMsg, Rect(compatBar.x + 10, compatBar.y + 4, compatBar.w - 20, 18), cFg);
+
+    // ------------------------------------------------------------------------
+    // 2. Sub-Tabs Bar: DETAILS | FEATURES | CHANGELOG
+    // ------------------------------------------------------------------------
+    int subY = compatBar.bottom() + 6;
+    int subH = 30;
+    renderer_.drawLine(area.x + 24, subY + subH - 1, area.right() - 24, subY + subH - 1, theme_.border);
+
+    int stx = area.x + 28;
+    auto drawDetailSubTab = [&](Rect& outRect, const char* label, bool active) {
+        int tw = renderer_.measureText(FontRole::UISmall, label) + 18;
+        outRect = Rect(stx, subY, tw, subH);
+        renderer_.drawText(FontRole::UISmall, label, outRect.x + 9, outRect.y + 7,
+                           active ? theme_.textBright : theme_.textMuted);
+        if (active) renderer_.drawRect(Rect(outRect.x + 4, outRect.bottom() - 2, outRect.w - 8, 2), theme_.accent);
+        stx += tw + 8;
+    };
+    drawDetailSubTab(tab.extSubTabDetails,   "DETAILS",   tab.extSubTab == 0);
+    drawDetailSubTab(tab.extSubTabFeatures,  "FEATURES",  tab.extSubTab == 1);
+    drawDetailSubTab(tab.extSubTabChangelog, "CHANGELOG", tab.extSubTab == 2);
+
+    // ------------------------------------------------------------------------
+    // 3. Two-Column Body: Left README/Features/Changelog + Right Metadata Panel
+    // ------------------------------------------------------------------------
+    Rect body(area.x, subY + subH + 2, area.w, std::max(0, area.bottom() - (subY + subH + 2)));
+    bool showRightCol = (body.w >= 540);
+    int rightW = showRightCol ? std::clamp(body.w * 28 / 100, 195, 265) : 0;
+    Rect leftCol(body.x, body.y, body.w - rightW, body.h);
+    Rect rightCol(leftCol.right(), body.y, rightW, body.h);
+
+    // Render Right Metadata Sidebar (Matches VS Code Marketplace / Categories / Resources)
+    if (showRightCol && !rightCol.isEmpty()) {
+        renderer_.drawLine(rightCol.x, rightCol.y + 8, rightCol.x, rightCol.bottom() - 8, theme_.border);
+        renderer_.pushClip(rightCol);
+        int rx = rightCol.x + 18;
+        int rw = rightCol.w - 30;
+        int ry = rightCol.y + 14;
+
+        renderer_.drawText(FontRole::UIBold, isInst ? "Installation" : "Marketplace", rx, ry, theme_.textBright);
+        ry += 24;
+
+        auto drawKV = [&](const char* k, const std::string& v, Color vColor) {
+            if (v.empty()) return;
+            renderer_.drawTextClipped(FontRole::UISmall, k, Rect(rx, ry, 76, 16), theme_.textMuted);
+            renderer_.drawTextClipped(FontRole::UISmall, v, Rect(rx + 78, ry, std::max(30, rw - 78), 16), vColor);
+            ry += 20;
+        };
+
+        drawKV("Identifier", item.id, theme_.textPrimary);
+        drawKV("Version", item.version.empty() ? "latest" : item.version, theme_.textPrimary);
+        drawKV("Publisher", item.publisher, theme_.textPrimary);
+        drawKV("Trust", item.verifiedPublisher ? "Verified" : "Unverified",
+               item.verifiedPublisher ? Color::hex(0x4EC9B0) : theme_.warningFg);
+        if (!det.publishedDate.empty()) drawKV("Updated", det.publishedDate, theme_.textPrimary);
+        if (isInst && !inst.sha256.empty()) drawKV("SHA-256", inst.sha256.substr(0, 12) + "...", Color::hex(0x73C991));
+        drawKV("Memory", "0 MB (Safe Mode)", Color::hex(0x73C991));
+
+        // Categories pills
+        std::vector<std::string> cats = det.categoriesList;
+        if (cats.empty() && !item.categories.empty()) cats.push_back(item.categories);
+        if (!cats.empty()) {
+            ry += 10;
+            renderer_.drawLine(rx, ry, rx + rw, ry, theme_.border);
+            ry += 12;
+            renderer_.drawText(FontRole::UIBold, "Categories", rx, ry, theme_.textBright);
+            ry += 22;
+            int cx = rx;
+            for (const auto& cat : cats) {
+                int cw = std::min(rw, renderer_.measureText(FontRole::UISmall, cat) + 14);
+                if (cx + cw > rx + rw) { cx = rx; ry += 22; }
+                Rect chip(cx, ry, cw, 19);
+                renderer_.drawRoundedRect(chip, 3, theme_.inputBg, theme_.border);
+                renderer_.drawTextClipped(FontRole::UISmall, cat, Rect(chip.x + 6, chip.y + 2, chip.w - 10, 15), theme_.textPrimary);
+                cx += cw + 6;
+            }
+            ry += 28;
+        }
+
+        // Resources links
+        ry += 8;
+        renderer_.drawLine(rx, ry, rx + rw, ry, theme_.border);
+        ry += 12;
+        renderer_.drawText(FontRole::UIBold, "Resources", rx, ry, theme_.textBright);
+        ry += 22;
+
+        if (!item.repoUrl.empty() && item.repoUrl.rfind("http", 0) == 0) {
+            tab.extRepoBtn = Rect(rx, ry, rw, 22);
+            renderer_.drawTextClipped(FontRole::UI, "Repository  ->", tab.extRepoBtn, theme_.infoFg);
+            hoverInfo(tab.extRepoBtn, item.repoUrl);
+            ry += 24;
+        }
+        if (!det.license.empty()) {
+            if (det.license.rfind("http", 0) == 0) {
+                tab.extLicenseBtn = Rect(rx, ry, rw, 22);
+                renderer_.drawTextClipped(FontRole::UI, "License  ->", tab.extLicenseBtn, theme_.infoFg);
+                hoverInfo(tab.extLicenseBtn, det.license);
+            } else {
+                renderer_.drawTextClipped(FontRole::UI, "License: " + det.license, Rect(rx, ry, rw, 22), theme_.textPrimary);
+            }
+            ry += 24;
+        }
+        if (!item.isLocalVsix) {
+            tab.extMarketBtn = Rect(rx, ry, rw, 22);
+            renderer_.drawTextClipped(FontRole::UI, "OpenVSX Page  ->", tab.extMarketBtn, theme_.infoFg);
+            hoverInfo(tab.extMarketBtn, "https://open-vsx.org/extension/" + item.publisher + "/" + item.name);
+        }
+        renderer_.popClip();
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Left Main Column: Scrollable README / FEATURES / CHANGELOG
+    // ------------------------------------------------------------------------
+    renderer_.pushClip(leftCol);
+    int padX = 28;
+    int colW = std::max(140, leftCol.w - padX * 2 - 10);
+    int baseY = leftCol.y + 14;
+    int y = baseY - tab.extScrollPx;
+
+    auto cleanInlineMarkdown = [](const std::string& raw) -> std::string {
+        // Strip HTML comments and HTML tags (<img ...>, <a ...>, <br>, etc.)
+        std::string noHtml;
+        noHtml.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (raw.compare(i, 4, "<!--") == 0) {
+                size_t end = raw.find("-->", i + 4);
+                i = (end == std::string::npos) ? raw.size() : (end + 2);
+                continue;
+            }
+            if (raw[i] == '<') {
+                size_t close = raw.find('>', i + 1);
+                if (close != std::string::npos && close - i < 260) {
+                    i = close;
+                    continue;
+                }
+            }
+            noHtml.push_back(raw[i]);
+        }
+
+        // Simplify Markdown images ![alt](url) and links [text](url) -> text, strip **/__/`
+        std::string out;
+        out.reserve(noHtml.size());
+        for (size_t i = 0; i < noHtml.size(); ++i) {
+            if (noHtml[i] == '!' && i + 1 < noHtml.size() && noHtml[i + 1] == '[') {
+                size_t rb = noHtml.find(']', i + 2);
+                if (rb != std::string::npos && rb + 1 < noHtml.size() && noHtml[rb + 1] == '(') {
+                    size_t rp = noHtml.find(')', rb + 2);
+                    if (rp != std::string::npos) {
+                        i = rp;
+                        continue; // skip shield badges / inline image URLs cleanly
+                    }
+                }
+            }
+            if (noHtml[i] == '[') {
+                size_t rb = noHtml.find(']', i + 1);
+                if (rb != std::string::npos && rb + 1 < noHtml.size() && noHtml[rb + 1] == '(') {
+                    size_t rp = noHtml.find(')', rb + 2);
+                    if (rp != std::string::npos) {
+                        std::string label = noHtml.substr(i + 1, rb - i - 1);
+                        if (label.find("![") == std::string::npos) out += label;
+                        i = rp;
+                        continue;
+                    }
+                }
+            }
+            if ((noHtml[i] == '*' && i + 1 < noHtml.size() && noHtml[i + 1] == '*') ||
+                (noHtml[i] == '_' && i + 1 < noHtml.size() && noHtml[i + 1] == '_')) {
+                ++i;
+                continue;
+            }
+            if (noHtml[i] == '`') continue;
+            out.push_back(noHtml[i]);
+        }
+        // Trim leading/trailing spaces
+        size_t s = 0;
+        while (s < out.size() && (out[s] == ' ' || out[s] == '\t' || out[s] == '\r')) ++s;
+        size_t e = out.size();
+        while (e > s && (out[e - 1] == ' ' || out[e - 1] == '\t' || out[e - 1] == '\r')) --e;
+        return out.substr(s, e - s);
+    };
+
+    auto drawWrappedText = [&](FontRole role, const std::string& text, int xPos, int widthPx, Color col, int lineH) {
+        if (text.empty()) return;
+        int drawH = std::max(lineH, renderer_.fontMetrics(role).height + 4);
+        size_t p = 0;
+        while (p < text.size()) {
+            // Pixel-accurate word wrap (never causes ragged 1-word orphan breaks!)
+            size_t end = p;
+            size_t lastGoodEnd = p;
+            while (end < text.size()) {
+                size_t nextSp = text.find(' ', end);
+                size_t wordEnd = (nextSp == std::string::npos) ? text.size() : nextSp;
+                int w = renderer_.measureTextSpan(role, text.data() + p, wordEnd - p);
+                if (w <= widthPx) {
+                    lastGoodEnd = wordEnd;
+                    end = (nextSp == std::string::npos) ? text.size() : (nextSp + 1);
+                } else {
+                    if (lastGoodEnd == p) {
+                        // Single long token wider than column: fit character-by-character
+                        size_t cEnd = p + 1;
+                        while (cEnd < wordEnd && renderer_.measureTextSpan(role, text.data() + p, cEnd - p + 1) <= widthPx) {
+                            ++cEnd;
+                        }
+                        lastGoodEnd = cEnd;
+                    }
+                    break;
+                }
+            }
+            if (lastGoodEnd <= p) lastGoodEnd = std::min(text.size(), p + 1);
+            if (y + drawH >= leftCol.y && y <= leftCol.bottom()) {
+                std::string seg = text.substr(p, lastGoodEnd - p);
+                renderer_.drawTextClipped(role, seg, Rect(xPos, y, widthPx, drawH), col, false);
+            }
+            y += lineH;
+            p = lastGoodEnd;
+            while (p < text.size() && text[p] == ' ') ++p;
+        }
+    };
+
+    auto renderMarkdownDoc = [&](const std::string& mdText) {
+        size_t pos = 0;
+        bool inCode = false;
+        std::vector<std::string> codeLines;
+
+        auto flushCode = [&]() {
+            if (codeLines.empty()) return;
+            int boxH = static_cast<int>(codeLines.size()) * 18 + 14;
+            if (y + boxH >= leftCol.y && y <= leftCol.bottom()) {
+                Rect cb(leftCol.x + padX, y, colW, boxH);
+                renderer_.drawRoundedRect(cb, 5, theme_.sideBarBg, theme_.border);
+                int cy = y + 7;
+                for (const auto& cl : codeLines) {
+                    renderer_.drawTextClipped(FontRole::Code, cl, Rect(cb.x + 10, cy, cb.w - 20, 17), theme_.synString, false);
+                    cy += 18;
+                }
+            }
+            y += boxH + 10;
+            codeLines.clear();
+        };
+
+        while (pos <= mdText.size()) {
+            size_t nl = mdText.find('\n', pos);
+            std::string rawLine = (nl == std::string::npos) ? mdText.substr(pos) : mdText.substr(pos, nl - pos);
+            if (!rawLine.empty() && rawLine.back() == '\r') rawLine.pop_back();
+            pos = (nl == std::string::npos) ? mdText.size() + 1 : nl + 1;
+
+            // Trim leading spaces for fence check
+            size_t fs = 0;
+            while (fs < rawLine.size() && (rawLine[fs] == ' ' || rawLine[fs] == '\t')) ++fs;
+            if (rawLine.compare(fs, 3, "```") == 0) {
+                if (inCode) { flushCode(); inCode = false; }
+                else { inCode = true; }
+                continue;
+            }
+            if (inCode) {
+                if (codeLines.size() < 40) codeLines.push_back(rawLine);
+                continue;
+            }
+
+            std::string trimmed = rawLine.substr(fs);
+            if (trimmed.empty()) {
+                y += 8;
+                continue;
+            }
+            if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
+                if (y >= leftCol.y && y <= leftCol.bottom()) {
+                    renderer_.drawLine(leftCol.x + padX, y + 6, leftCol.x + padX + colW, y + 6, theme_.border);
+                }
+                y += 16;
+                continue;
+            }
+            if (trimmed.rfind("### ", 0) == 0) {
+                y += 6;
+                drawWrappedText(FontRole::UIBold, cleanInlineMarkdown(trimmed.substr(4)), leftCol.x + padX, colW, theme_.textBright, 22);
+                y += 2;
+                continue;
+            }
+            if (trimmed.rfind("## ", 0) == 0) {
+                y += 10;
+                drawWrappedText(FontRole::UIBold, cleanInlineMarkdown(trimmed.substr(3)), leftCol.x + padX, colW, theme_.textBright, 24);
+                if (y >= leftCol.y && y <= leftCol.bottom()) {
+                    renderer_.drawLine(leftCol.x + padX, y, leftCol.x + padX + colW, y, theme_.border);
+                }
+                y += 8;
+                continue;
+            }
+            if (trimmed.rfind("# ", 0) == 0) {
+                y += 6;
+                drawWrappedText(FontRole::UIBold, cleanInlineMarkdown(trimmed.substr(2)), leftCol.x + padX, colW, theme_.textBright, 26);
+                if (y >= leftCol.y && y <= leftCol.bottom()) {
+                    renderer_.drawLine(leftCol.x + padX, y, leftCol.x + padX + colW, y, theme_.accent);
+                }
+                y += 10;
+                continue;
+            }
+            if (trimmed.rfind("> ", 0) == 0) {
+                std::string q = cleanInlineMarkdown(trimmed.substr(2));
+                if (!q.empty()) {
+                    int startY = y;
+                    drawWrappedText(FontRole::UI, q, leftCol.x + padX + 14, colW - 14, theme_.textMuted, 20);
+                    if (y >= leftCol.y && startY <= leftCol.bottom()) {
+                        renderer_.drawRect(Rect(leftCol.x + padX + 2, startY + 2, 3, std::max(14, y - startY - 4)), theme_.accent);
+                    }
+                    y += 4;
+                }
+                continue;
+            }
+            if (trimmed.rfind("- ", 0) == 0 || trimmed.rfind("* ", 0) == 0) {
+                std::string itemTxt = cleanInlineMarkdown(trimmed.substr(2));
+                if (!itemTxt.empty()) {
+                    if (y + 18 >= leftCol.y && y <= leftCol.bottom()) {
+                        renderer_.drawCircleFilled(leftCol.x + padX + 6, y + 9, 2, theme_.accent);
+                    }
+                    drawWrappedText(FontRole::UI, itemTxt, leftCol.x + padX + 16, colW - 16, theme_.textPrimary, 20);
+                    y += 2;
+                }
+                continue;
+            }
+
+            std::string clean = cleanInlineMarkdown(trimmed);
+            if (!clean.empty()) {
+                drawWrappedText(FontRole::UI, clean, leftCol.x + padX, colW, theme_.textPrimary, 20);
+                y += 4;
+            }
+        }
+        flushCode();
+    };
+
+    if (tab.extSubTab == 0) {
+        if (det.loading) {
+            renderer_.drawText(FontRole::UI, "Fetching README & metadata from OpenVSX...", leftCol.x + padX, y + 6, theme_.textMuted);
+            y += 32;
+        } else {
+            renderMarkdownDoc(det.readmeMarkdown);
+        }
+    } else if (tab.extSubTab == 1) {
+        // FEATURES & SECURITY AUDIT TAB
+        renderer_.drawText(FontRole::UIBold, "Security & Zero-RAM Compatibility Profile", leftCol.x + padX, y, theme_.textBright);
+        y += 26;
+        drawWrappedText(FontRole::UI,
+                        "Tiny VS runs in Zero-RAM Safe Mode: Color Themes and Code Snippets are parsed natively in C++ with zero Node.js processes and zero background CPU/RAM overhead.",
+                        leftCol.x + padX, colW, theme_.textPrimary, 20);
+        y += 10;
+
+        if (!item.warnings.empty()) {
+            renderer_.drawText(FontRole::UIBold, "Pre-Install Security Checks", leftCol.x + padX, y, theme_.warningFg);
+            y += 22;
+            for (const auto& w : item.warnings) {
+                drawWrappedText(FontRole::UI, "! " + w, leftCol.x + padX + 6, colW - 6,
+                                item.risk == RiskLevel::HighRisk ? theme_.errorFg : theme_.warningFg, 20);
+                y += 4;
+            }
+            y += 8;
+        }
+
+        if (isInst) {
+            renderer_.drawText(FontRole::UIBold, "Installed Contributions", leftCol.x + padX, y, theme_.textBright);
+            y += 24;
+            if (!inst.themes.empty()) {
+                renderer_.drawText(FontRole::UISmall, "Color Themes (" + std::to_string(inst.themes.size()) + "):", leftCol.x + padX, y, theme_.textMuted);
+                y += 20;
+                for (const auto& th : inst.themes) {
+                    Rect row(leftCol.x + padX, y, std::min(colW, 380), 28);
+                    if (row.bottom() >= leftCol.y && row.y <= leftCol.bottom()) {
+                        renderer_.drawRoundedRect(row, 4, theme_.inputBg, theme_.border);
+                        renderer_.drawTextClipped(FontRole::UI, th.label, Rect(row.x + 10, row.y + 4, row.w - 86, 20), theme_.textBright);
+                        Rect apBtn(row.right() - 70, row.y + 4, 62, 20);
+                        renderer_.drawRoundedRect(apBtn, 3, theme_.accent);
+                        renderer_.drawTextClipped(FontRole::UISmall, "Apply", Rect(apBtn.x + 15, apBtn.y + 2, 40, 16), Color::hex(0xFFFFFF));
+                        tab.extThemeApplyHits.push_back({apBtn, th.jsonPath});
+                    }
+                    y += 34;
+                }
+            }
+            renderer_.drawText(FontRole::UI, "Loaded Code Snippets: " + std::to_string(inst.snippetCount) +
+                               " (available in editor autocomplete)", leftCol.x + padX, y + 4, Color::hex(0x73C991));
+            y += 28;
+            if (!inst.auditNotes.empty()) {
+                renderer_.drawText(FontRole::UIBold, "Package Audit Log", leftCol.x + padX, y + 4, theme_.textBright);
+                y += 26;
+                for (const auto& note : inst.auditNotes) {
+                    drawWrappedText(FontRole::UISmall, "- " + note, leftCol.x + padX + 6, colW - 6, theme_.textMuted, 18);
+                    y += 2;
+                }
+            }
+        } else {
+            renderer_.drawText(FontRole::UI, "Click 'Install' above to review the Publisher Trust check and inspect full package contents.",
+                               leftCol.x + padX, y + 4, theme_.textMuted);
+            y += 26;
+        }
+    } else {
+        if (det.loading) {
+            renderer_.drawText(FontRole::UI, "Fetching CHANGELOG from OpenVSX...", leftCol.x + padX, y + 6, theme_.textMuted);
+            y += 32;
+        } else {
+            renderMarkdownDoc(det.changelogMarkdown);
+        }
+    }
+
+    // Track scroll limit & draw subtle vertical scrollbar on left column
+    int totalContentH = (y + tab.extScrollPx) - baseY + 32;
+    tab.extMaxScrollPx = std::max(0, totalContentH - leftCol.h);
+    tab.extScrollPx = std::clamp(tab.extScrollPx, 0, tab.extMaxScrollPx);
+    if (tab.extMaxScrollPx > 0 && leftCol.h > 40) {
+        int barH = std::max(28, leftCol.h * leftCol.h / std::max(1, totalContentH));
+        int barY = leftCol.y + (leftCol.h - barH) * tab.extScrollPx / tab.extMaxScrollPx;
+        renderer_.drawRoundedRect(Rect(leftCol.right() - 8, barY, 5, barH), 2, theme_.scrollbarSlider);
+    }
+
+    renderer_.popClip();
+    renderer_.popClip();
+}
+
 Rect Workbench::findOverlayRect(const Rect& area) const {
     int width = std::min(320, area.w - 24);
     return width >= 120 ? Rect(area.right() - width - 12, area.y + 40, width, showReplaceRow_ ? 68 : 36) : Rect{};
@@ -1996,9 +3255,11 @@ void Workbench::renderAutocompletePopup() {
     for (size_t i = 0; i < acItems_.size(); ++i) {
         Rect ir(pop.x + 3, pop.y + 3 + static_cast<int>(i) * itemH, pop.w - 6, itemH);
         bool sel = (static_cast<int>(i) == acSelected_);
+        bool isSnip = (i < acSnippets_.size());
         if (sel) renderer_.drawRoundedRect(ir, 3, theme_.menuHoverBg);
-        renderer_.drawText(FontRole::UISmall, "abc", ir.x + 5, ir.y + 3, theme_.synType);
-        renderer_.drawTextClipped(FontRole::Code, acItems_[i], Rect(ir.x + 32, ir.y, ir.w - 36, ir.h),
+        renderer_.drawText(FontRole::UISmall, isSnip ? "snip" : "abc", ir.x + 5, ir.y + 3,
+                           isSnip ? theme_.accent : theme_.synType);
+        renderer_.drawTextClipped(FontRole::Code, acItems_[i], Rect(ir.x + 36, ir.y, ir.w - 40, ir.h),
                                   sel ? Color::hex(0xFFFFFF) : theme_.textPrimary);
     }
 }
@@ -2164,34 +3425,107 @@ void Workbench::renderTerminalCanvas(const Rect& area, TerminalSession* sess, bo
 // Right Secondary Side Bar — Native Multi-Provider AI Agent Panel (Matches Screenshots 1-3, 6-10)
 // ============================================================================
 
+void Workbench::sendAgentOrCliPrompt() {
+    if (agentInput_.empty()) return;
+    if (agentCliMode_) {
+        if (cliAgent_.isBusy()) return;
+        std::string relFile;
+        if (cliAttachActiveFile_ && activeTab() && activeTab()->mode == TabContentMode::Code && !activeTab()->doc->filePath().empty()) {
+            relFile = workspace_.toRelativePath(activeTab()->doc->filePath());
+        }
+        std::string cwd = workspace_.hasFolder() ? workspace_.rootPath() : Platform::getCurrentWorkingDir();
+        cliAgent_.sendPrompt(agentInput_, cwd, relFile);
+        agentInput_.clear();
+        cliScrollY_ = 999999; // auto-scroll to newest turn
+        return;
+    }
+    if (agent_.isBusy()) return;
+    std::string fn = activeTab() ? activeTab()->doc->displayName() : "";
+    std::string code = activeTab() ? activeTab()->doc->getTextRange(0, std::min<size_t>(activeTab()->doc->totalBytes(), 12000)) : "";
+    agent_.sendPrompt(agentInput_, fn, code);
+    agentInput_.clear();
+    showAgentHistory_ = false;
+}
+
 void Workbench::renderAgentSidebar() {
     renderer_.drawRect(rRightAgent_, theme_.sideBarBg);
     renderer_.drawLine(rRightAgent_.x, rRightAgent_.y, rRightAgent_.x, rRightAgent_.bottom(), theme_.border);
 
     renderer_.pushClip(rRightAgent_);
 
-    // Top Header Bar
+    // Top Header Bar: [History] [API | CLI] ... [Pretty] [Key?] [+] [x]
     int hdrH = 34;
+    rAgentModeApi_ = rAgentModeCli_ = rAgentPrettyBtn_ = rAgentKeyBtn_ = rAgentNewBtn_ = rAgentCloseBtn_ = {};
+
     Rect btnHist(rRightAgent_.x + 8, rRightAgent_.y + 6, 22, 22);
-    Rect btnKey(rRightAgent_.right() - 88, rRightAgent_.y + 6, 36, 22);
-    Rect btnNew(rRightAgent_.right() - 48, rRightAgent_.y + 6, 20, 22);
-    Rect btnClose(rRightAgent_.right() - 26, rRightAgent_.y + 6, 20, 22);
+    Icons::drawUiIcon(renderer_, agentCliMode_ ? UiIcon::SyncArrows : UiIcon::HistoryClock,
+                      btnHist.x + 3, btnHist.y + 3, 16,
+                      (!agentCliMode_ && showAgentHistory_) ? theme_.accent : theme_.textPrimary);
+    hoverInfo(btnHist, agentCliMode_ ? "Rescan installed CLIs & login status"
+                                     : (showAgentHistory_ ? "Hide conversation history" : "Show conversation history"));
 
-    Icons::drawUiIcon(renderer_, UiIcon::HistoryClock, btnHist.x + 3, btnHist.y + 3, 16,
-                      showAgentHistory_ ? theme_.accent : theme_.textPrimary);
-    renderer_.drawText(FontRole::UIBold, "Agent", btnHist.right() + 6, rRightAgent_.y + 8, theme_.textBright);
+    // Segmented [API | CLI] switcher pill
+    int segX = btnHist.right() + 6;
+    Rect segBox(segX, rRightAgent_.y + 6, 76, 22);
+    renderer_.drawRoundedRect(segBox, 4, theme_.inputBg, theme_.border);
+    rAgentModeApi_ = Rect(segBox.x + 1, segBox.y + 1, 37, 20);
+    rAgentModeCli_ = Rect(segBox.x + 38, segBox.y + 1, 37, 20);
+    if (!agentCliMode_) renderer_.drawRoundedRect(rAgentModeApi_, 3, theme_.listActiveSelectionBg);
+    else                renderer_.drawRoundedRect(rAgentModeCli_, 3, theme_.listActiveSelectionBg);
+    renderer_.drawText(FontRole::UISmall, "API", rAgentModeApi_.x + 8, rAgentModeApi_.y + 2,
+                       !agentCliMode_ ? theme_.textBright : theme_.textMuted);
+    renderer_.drawText(FontRole::UISmall, "CLI", rAgentModeCli_.x + 9, rAgentModeCli_.y + 2,
+                       agentCliMode_ ? theme_.textBright : theme_.textMuted);
+    hoverInfo(rAgentModeApi_, "Built-in API Chat (BYOK, ~14 MB RAM)");
+    hoverInfo(rAgentModeCli_, "Coding Agent CLIs (Codex, Gemini, Claude)");
 
-    renderer_.drawRoundedRect(btnKey, 4, btnKey.contains(mouseX_, mouseY_) ? theme_.accent : theme_.hoverBg, theme_.border);
-    renderer_.drawText(FontRole::UISmall, "Key", btnKey.x + 7, btnKey.y + 3, theme_.textBright);
-    Icons::drawUiIcon(renderer_, UiIcon::Plus, btnNew.x + 3, btnNew.y + 4, 14, theme_.textPrimary);
-    Icons::drawUiIcon(renderer_, UiIcon::Close, btnClose.x + 3, btnClose.y + 4, 14, theme_.textPrimary);
-    hoverInfo(btnHist, showAgentHistory_ ? "Hide conversation history" : "Show conversation history");
-    hoverInfo(btnKey, "Configure API key");
-    hoverInfo(btnNew, "New conversation");
-    hoverInfo(btnClose, "Hide the AI Agent", "Ctrl+Alt+B");
+    // Right Header Controls: [Pretty] button (always accessible at top!) + [Key] (API only) + [+] + [x]
+    rAgentCloseBtn_ = Rect(rRightAgent_.right() - 26, rRightAgent_.y + 6, 20, 22);
+    rAgentNewBtn_   = Rect(rRightAgent_.right() - 48, rRightAgent_.y + 6, 20, 22);
+
+    int rx = rAgentNewBtn_.x - 6;
+    if (!agentCliMode_) {
+        rAgentKeyBtn_ = Rect(rx - 34, rRightAgent_.y + 6, 34, 22);
+        renderer_.drawRoundedRect(rAgentKeyBtn_, 4, rAgentKeyBtn_.contains(mouseX_, mouseY_) ? theme_.accent : theme_.hoverBg, theme_.border);
+        renderer_.drawText(FontRole::UISmall, "Key", rAgentKeyBtn_.x + 6, rAgentKeyBtn_.y + 3, theme_.textBright);
+        hoverInfo(rAgentKeyBtn_, "Configure API key");
+        rx = rAgentKeyBtn_.x - 6;
+    }
+
+    // Prominent Top "Pretty" Button!
+    bool prettyActive = (agentCliMode_ && cliPrettyMode_);
+    int prettyW = 58;
+    if (rx - prettyW >= segBox.right() + 6) {
+        rAgentPrettyBtn_ = Rect(rx - prettyW, rRightAgent_.y + 6, prettyW, 22);
+        Color pBg = prettyActive ? theme_.accent :
+                    (rAgentPrettyBtn_.contains(mouseX_, mouseY_) ? theme_.hoverBg : theme_.inputBg);
+        renderer_.drawRoundedRect(rAgentPrettyBtn_, 4, pBg, prettyActive ? theme_.accent : theme_.border);
+        const char* pLbl = (agentCliMode_ && !cliPrettyMode_) ? "TUI" : "Pretty";
+        Icons::drawUiIcon(renderer_, UiIcon::SparkleAI, rAgentPrettyBtn_.x + 4, rAgentPrettyBtn_.y + 4, 13,
+                          prettyActive ? Color::hex(0xFFFFFF) : theme_.accent);
+        renderer_.drawText(FontRole::UISmall, pLbl, rAgentPrettyBtn_.x + 19, rAgentPrettyBtn_.y + 3,
+                           prettyActive ? Color::hex(0xFFFFFF) : theme_.textBright);
+        hoverInfo(rAgentPrettyBtn_, !agentCliMode_ ? "Open Pretty CLI Agent (Codex / Gemini / Claude)"
+                                                   : (cliPrettyMode_ ? "Pretty CLI Cards ON (click for Live TUI)"
+                                                                     : "Live TUI Mode (click for Pretty CLI Cards)"));
+    }
+
+    Icons::drawUiIcon(renderer_, UiIcon::Plus, rAgentNewBtn_.x + 3, rAgentNewBtn_.y + 4, 14, theme_.textPrimary);
+    Icons::drawUiIcon(renderer_, UiIcon::Close, rAgentCloseBtn_.x + 3, rAgentCloseBtn_.y + 4, 14, theme_.textPrimary);
+    hoverInfo(rAgentNewBtn_, agentCliMode_ ? "New CLI session" : "New conversation");
+    hoverInfo(rAgentCloseBtn_, "Hide the AI Agent", "Ctrl+Alt+B");
     renderer_.drawLine(rRightAgent_.x, rRightAgent_.y + hdrH, rRightAgent_.right(), rRightAgent_.y + hdrH, theme_.border);
 
-    // Composer Box at Bottom
+    if (agentCliMode_) {
+        Rect cliBody(rRightAgent_.x + 1, rRightAgent_.y + hdrH + 1, rRightAgent_.w - 2, std::max(0, rRightAgent_.h - hdrH - 1));
+        renderCliAgentBody(cliBody);
+        renderer_.popClip();
+        return;
+    }
+
+    // ========================================================================
+    // API Mode (Existing Built-in BYOK Multi-Provider Chat)
+    // ========================================================================
     int compH = 92;
     Rect compBox(rRightAgent_.x + 10, rRightAgent_.bottom() - compH - 10, rRightAgent_.w - 20, compH);
     bool agentFocused = (focus_ == FocusTarget::AgentInput);
@@ -2207,7 +3541,7 @@ void Workbench::renderAgentSidebar() {
     renderer_.drawTextClipped(FontRole::UI, promptDisp, Rect(compBox.x + 10, compBox.y + 26, compBox.w - 20, 30),
                               (agentInput_.empty() && !agentFocused) ? theme_.textMuted : theme_.textBright, false);
 
-    // Provider / Model Picker Pill + Send Arrow Button (Matches Screenshot 10!)
+    // Provider / Model Picker Pill + Send Arrow Button
     const auto& presets = AgentPanel::presets();
     std::string provLabel = std::string(presets[static_cast<size_t>(agent_.providerIndex())].providerName) + "  v";
     Rect modelBtn(compBox.x + 8, compBox.bottom() - 28, std::min(compBox.w - 52, renderer_.measureText(FontRole::UISmall, provLabel) + 22), 22);
@@ -2227,30 +3561,34 @@ void Workbench::renderAgentSidebar() {
     renderer_.pushClip(chatArea);
 
     if (showAgentHistory_) {
-        // Conversations Drawer (Matches Screenshots 6 & 7!)
         Rect newConvBtn(chatArea.x + 12, chatArea.y + 10, chatArea.w - 24, 28);
         renderer_.drawRoundedRect(newConvBtn, 5, theme_.hoverBg, theme_.border);
         renderer_.drawText(FontRole::UI, "+  New Conversation", newConvBtn.x + 12, newConvBtn.y + 5, theme_.textBright);
         renderer_.drawText(FontRole::UISmall, "Conversations", chatArea.x + 14, chatArea.y + 48, theme_.textMuted);
 
-        for (int i = 0; i < agent_.conversationCount(); ++i) {
-            Rect cr(chatArea.x + 8, chatArea.y + 70 + i * 28, chatArea.w - 16, 26);
-            bool act = (i == agent_.activeConversationIndex());
-            if (act) renderer_.drawRoundedRect(cr, 4, theme_.listActiveSelectionBg);
-            else if (cr.contains(mouseX_, mouseY_)) renderer_.drawRoundedRect(cr, 4, theme_.listHoverBg);
-            renderer_.drawTextClipped(FontRole::UI, agent_.conversationTitle(i), cr.inset(6), act ? theme_.textBright : theme_.textPrimary);
+        auto hist = agent_.nonEmptyConversations();
+        if (hist.empty()) {
+            renderer_.drawTextClipped(FontRole::UISmall, "No conversations yet. Send a message to start.",
+                                      Rect(chatArea.x + 14, chatArea.y + 74, chatArea.w - 28, 20), theme_.textMuted);
+        } else {
+            for (size_t i = 0; i < hist.size(); ++i) {
+                Rect cr(chatArea.x + 8, chatArea.y + 70 + static_cast<int>(i) * 28, chatArea.w - 16, 26);
+                bool act = (hist[i].first == agent_.activeConversationIndex());
+                if (act) renderer_.drawRoundedRect(cr, 4, theme_.listActiveSelectionBg);
+                else if (cr.contains(mouseX_, mouseY_)) renderer_.drawRoundedRect(cr, 4, theme_.listHoverBg);
+                renderer_.drawTextClipped(FontRole::UI, hist[i].second, cr.inset(6), act ? theme_.textBright : theme_.textPrimary);
+            }
         }
     } else {
         auto msgs = agent_.activeMessagesSnapshot();
         if (msgs.empty()) {
-            // Empty State Greeting (Matches Screenshots 2 & 3!)
             int cx = chatArea.x + chatArea.w / 2;
             int cy = chatArea.y + chatArea.h / 2 - 20;
             renderer_.drawAppLogo(cx - 28, cy - 52, 56, 75);
             hoverInfo(Rect(cx - 28, cy - 52, 56, 56), "Tiny VS Agent");
             std::string greet = "What should we build today?";
             renderer_.drawText(FontRole::UIBold, greet, cx - renderer_.measureText(FontRole::UIBold, greet) / 2, cy + 16, theme_.textBright);
-            std::string sub = "Supports Gemini, NVIDIA NIM, OpenAI, OpenRouter, Grok & Ollama";
+            std::string sub = "Use API Keys here or click 'Pretty' for Codex / Gemini / Claude CLIs";
             renderer_.drawTextClipped(FontRole::UISmall, sub, Rect(chatArea.x + 14, cy + 42, chatArea.w - 28, 20), theme_.textMuted);
         } else {
             int y = chatArea.y + 10 - agentScrollY_;
@@ -2258,7 +3596,6 @@ void Workbench::renderAgentSidebar() {
 
             for (size_t m = 0; m < msgs.size(); ++m) {
                 const ChatMessage& msg = msgs[m];
-                // Word/char wrap into visual lines
                 std::vector<std::string> wrapped;
                 size_t p = 0;
                 const std::string& txt = msg.content.empty() && !msg.isUser && agent_.isBusy() ? "Thinking..." : msg.content;
@@ -2300,7 +3637,7 @@ void Workbench::renderAgentSidebar() {
     }
     renderer_.popClip();
 
-    // Model / Provider Popup Selector (Matches Screenshot 10!)
+    // Model / Provider Popup Selector
     if (showModelPopup_) {
         int itemH = 26;
         int popH = static_cast<int>(presets.size()) * itemH + 34;
@@ -2325,6 +3662,447 @@ void Workbench::renderAgentSidebar() {
     renderer_.popClip();
 }
 
+void Workbench::renderCliAgentBody(const Rect& area) {
+    rCliTabCodex_ = rCliTabGemini_ = rCliTabClaude_ = rCliTabMore_ = {};
+    rCliAttachChip_ = rCliAutoBtn_ = rCliLoginBtn_ = rCliCopyInstallBtn_ = rCliRunInstallBtn_ = {};
+    rCliTuiArea_ = rCliTuiFileBtn_ = rCliTuiCtrlCBtn_ = rCliTuiRestartBtn_ = rCliTuiPrettyBtn_ = {};
+    cliCodeHits_.clear();
+
+    const auto& presets = CliAgentManager::presets();
+    int actIdx = cliAgent_.activePresetIndex();
+    const CliAgentPreset& curPreset = presets[static_cast<size_t>(actIdx)];
+    CliAgentStatus curStatus = cliAgent_.statusOf(actIdx);
+    Color accentCol = Color::hex(curPreset.accentHex);
+
+    // 1. Agent Switcher Strip: [Codex] [Gemini] [Claude] [More]
+    int stripH = 30;
+    int tabW = std::max(46, (area.w - 20) / 4);
+    int tx = area.x + 8;
+    auto drawAgentTab = [&](Rect& outR, int presetIdx, const char* lbl, bool active) {
+        outR = Rect(tx, area.y + 4, tabW - 2, 22);
+        bool hov = outR.contains(mouseX_, mouseY_);
+        renderer_.drawRoundedRect(outR, 4, active ? theme_.listActiveSelectionBg : (hov ? theme_.hoverBg : theme_.sideBarBg));
+        if (presetIdx >= 0) {
+            CliAgentStatus st = cliAgent_.statusOf(presetIdx);
+            Color dot = st.signedIn ? Color::hex(0x22C55E) : (st.installed ? theme_.warningFg : theme_.textMuted.withAlpha(110));
+            renderer_.drawCircleFilled(outR.x + 8, outR.y + 11, 3, dot);
+            renderer_.drawTextClipped(FontRole::UISmall, lbl, Rect(outR.x + 15, outR.y + 2, outR.w - 17, 18),
+                                      active ? theme_.textBright : theme_.textMuted);
+            if (active) renderer_.drawRect(Rect(outR.x + 4, outR.bottom() - 2, outR.w - 8, 2), Color::hex(presets[static_cast<size_t>(presetIdx)].accentHex));
+            hoverInfo(outR, st.authSummary);
+        } else {
+            renderer_.drawTextClipped(FontRole::UISmall, lbl, Rect(outR.x + 6, outR.y + 2, outR.w - 10, 18),
+                                      active ? theme_.textBright : theme_.textMuted);
+            if (active) renderer_.drawRect(Rect(outR.x + 4, outR.bottom() - 2, outR.w - 8, 2), accentCol);
+            hoverInfo(outR, "Aider, OpenCode, or Custom CLI");
+        }
+        tx += tabW + 1;
+    };
+    drawAgentTab(rCliTabCodex_,  0, "Codex",  actIdx == 0);
+    drawAgentTab(rCliTabGemini_, 1, "Gemini", actIdx == 1);
+    drawAgentTab(rCliTabClaude_, 2, "Claude", actIdx == 2);
+    drawAgentTab(rCliTabMore_,  -1, actIdx >= 3 ? curPreset.displayName : "More v", actIdx >= 3);
+    renderer_.drawLine(area.x, area.y + stripH, area.right(), area.y + stripH, theme_.border);
+
+    // ------------------------------------------------------------------------
+    // Mode B: Live Interactive TUI (ConPTY / openpty inside Agent Panel)
+    // ------------------------------------------------------------------------
+    if (!cliPrettyMode_) {
+        int barH = 34;
+        rCliTuiArea_ = Rect(area.x, area.y + stripH + 1, area.w, std::max(0, area.h - stripH - barH - 2));
+        renderer_.drawRect(rCliTuiArea_, theme_.editorBg);
+
+        if (!curStatus.installed && curPreset.kind != CliAgentKind::Custom) {
+            int cy = rCliTuiArea_.y + 24;
+            renderer_.drawTextClipped(FontRole::UIBold, std::string(curPreset.displayName) + " CLI not found on PATH",
+                                      Rect(rCliTuiArea_.x + 14, cy, rCliTuiArea_.w - 28, 22), theme_.textBright);
+            renderer_.drawTextClipped(FontRole::Code, curPreset.installCmd,
+                                      Rect(rCliTuiArea_.x + 14, cy + 28, rCliTuiArea_.w - 28, 20), theme_.synString);
+            rCliCopyInstallBtn_ = Rect(rCliTuiArea_.x + 14, cy + 56, 84, 24);
+            rCliRunInstallBtn_  = Rect(rCliTuiArea_.x + 106, cy + 56, 130, 24);
+            renderer_.drawRoundedRect(rCliCopyInstallBtn_, 4, theme_.hoverBg, theme_.border);
+            renderer_.drawText(FontRole::UISmall, "Copy Cmd", rCliCopyInstallBtn_.x + 12, rCliCopyInstallBtn_.y + 4, theme_.textBright);
+            renderer_.drawRoundedRect(rCliRunInstallBtn_, 4, accentCol);
+            renderer_.drawText(FontRole::UISmall, "Install in Terminal", rCliRunInstallBtn_.x + 12, rCliRunInstallBtn_.y + 4, Color::hex(0xFFFFFF));
+        } else {
+            if (!cliAgent_.tuiSession()) {
+                FontMetrics fm = renderer_.fontMetrics(FontRole::Code);
+                int cols = std::max(30, (rCliTuiArea_.w - 16) / std::max(6, fm.aveCharWidth));
+                int rows = std::max(8, (rCliTuiArea_.h - 8) / std::max(15, fm.height + 2));
+                cliAgent_.ensureTuiRunning(workspace_.hasFolder() ? workspace_.rootPath() : Platform::getCurrentWorkingDir(), cols, rows, false);
+            }
+            renderTerminalCanvas(rCliTuiArea_, cliAgent_.tuiSession(), focus_ == FocusTarget::CliTui);
+        }
+
+        // Bottom Live TUI Control Bar
+        Rect tbar(area.x, area.bottom() - barH, area.w, barH);
+        renderer_.drawRect(tbar, theme_.sideBarBg);
+        renderer_.drawLine(tbar.x, tbar.y, tbar.right(), tbar.y, theme_.border);
+        int bx = tbar.x + 8;
+        int by = tbar.y + 6;
+        auto drawTuiBtn = [&](Rect& r, int w, const char* lbl, Color bg, Color fg) {
+            r = Rect(bx, by, w, 22);
+            renderer_.drawRoundedRect(r, 4, r.contains(mouseX_, mouseY_) ? theme_.hoverBg : bg, theme_.border);
+            int lw = renderer_.measureText(FontRole::UISmall, lbl);
+            renderer_.drawText(FontRole::UISmall, lbl, r.x + std::max(4, (r.w - lw) / 2), r.y + 3, fg);
+            bx += w + 6;
+        };
+        drawTuiBtn(rCliTuiFileBtn_,    52, "@ File",  theme_.inputBg, theme_.textPrimary);
+        drawTuiBtn(rCliTuiCtrlCBtn_,   52, "Ctrl+C",  theme_.inputBg, theme_.warningFg);
+        drawTuiBtn(rCliTuiRestartBtn_, 58, "Restart", theme_.inputBg, theme_.textPrimary);
+        int remW = std::max(64, tbar.right() - bx - 8);
+        rCliTuiPrettyBtn_ = Rect(tbar.right() - remW - 8, by, remW, 22);
+        renderer_.drawRoundedRect(rCliTuiPrettyBtn_, 4, theme_.accent);
+        int plw = renderer_.measureText(FontRole::UISmall, "Pretty Chat");
+        renderer_.drawText(FontRole::UISmall, "Pretty Chat", rCliTuiPrettyBtn_.x + std::max(4, (rCliTuiPrettyBtn_.w - plw) / 2), rCliTuiPrettyBtn_.y + 3, Color::hex(0xFFFFFF));
+    } else {
+        // --------------------------------------------------------------------
+        // Mode A: Pretty Structured CLI Agent Chat (Zero-RAM Idle, JSONL Cards)
+        // --------------------------------------------------------------------
+        int compH = 96;
+        Rect compBox(area.x + 10, area.bottom() - compH - 10, area.w - 20, compH);
+        bool agentFocused = (focus_ == FocusTarget::AgentInput);
+        renderer_.drawRoundedRect(compBox, 8, theme_.inputBg, agentFocused ? accentCol : theme_.inputBorder);
+
+        // Top row inside composer: [@ active_file toggle chip]  +  [Safe / Auto pill]
+        std::string ctxText = (activeTab() && activeTab()->mode == TabContentMode::Code)
+                                  ? ("@ " + activeTab()->doc->displayName())
+                                  : "@ workspace";
+        int chipW = std::min(compBox.w - 86, renderer_.measureText(FontRole::UISmall, ctxText) + 14);
+        rCliAttachChip_ = Rect(compBox.x + 8, compBox.y + 6, chipW, 18);
+        renderer_.drawRoundedRect(rCliAttachChip_, 3, cliAttachActiveFile_ ? accentCol.withAlpha(42) : theme_.hoverBg,
+                                  cliAttachActiveFile_ ? accentCol : theme_.border);
+        renderer_.drawTextClipped(FontRole::UISmall, ctxText, Rect(rCliAttachChip_.x + 6, rCliAttachChip_.y + 1, rCliAttachChip_.w - 10, 16),
+                                  cliAttachActiveFile_ ? theme_.textBright : theme_.textMuted);
+        hoverInfo(rCliAttachChip_, cliAttachActiveFile_ ? "Active file attached (click to detach)" : "Click to attach active file");
+
+        bool autoEd = cliAgent_.autoApprove();
+        rCliAutoBtn_ = Rect(compBox.right() - 62, compBox.y + 6, 54, 18);
+        renderer_.drawRoundedRect(rCliAutoBtn_, 3, autoEd ? Color(217, 119, 6, 65) : Color(34, 139, 88, 55),
+                                  autoEd ? theme_.warningFg : Color::hex(0x2E7D5B));
+        const char* modeLbl = autoEd ? "Auto" : "Safe";
+        int mlw = renderer_.measureText(FontRole::UISmall, modeLbl);
+        renderer_.drawText(FontRole::UISmall, modeLbl, rCliAutoBtn_.x + std::max(4, (rCliAutoBtn_.w - mlw) / 2), rCliAutoBtn_.y + 1,
+                           autoEd ? theme_.warningFg : Color::hex(0x73C991));
+        hoverInfo(rCliAutoBtn_, autoEd ? "Auto-Edit mode (click for Safe Read-Only)" : "Safe mode (click for Auto-Edit permissions)");
+
+        // Prompt input text
+        std::string placeholder = "Ask " + std::string(curPreset.displayName) + " CLI...";
+        std::string promptDisp = agentInput_.empty() ? placeholder : agentInput_;
+        renderer_.drawTextClipped(FontRole::UI, promptDisp, Rect(compBox.x + 10, compBox.y + 28, compBox.w - 20, 32),
+                                  agentInput_.empty() ? theme_.textMuted : theme_.textBright, false);
+
+        // Bottom bar inside composer: status badge + Send/Stop circle button
+        Color stDot = curStatus.signedIn ? Color::hex(0x22C55E) : (curStatus.installed ? theme_.warningFg : theme_.errorFg);
+        renderer_.drawCircleFilled(compBox.x + 14, compBox.bottom() - 17, 3, stDot);
+        std::string stBadge = std::string(curPreset.displayName) + "  -  " + curStatus.authSummary;
+        renderer_.drawTextClipped(FontRole::UISmall, stBadge, Rect(compBox.x + 22, compBox.bottom() - 25, compBox.w - 60, 18), theme_.textMuted);
+
+        Rect sendBtn(compBox.right() - 32, compBox.bottom() - 30, 24, 24);
+        renderer_.drawCircleFilled(sendBtn.x + 12, sendBtn.y + 12, 11, cliAgent_.isBusy() ? theme_.warningFg : accentCol);
+        Icons::drawUiIcon(renderer_, cliAgent_.isBusy() ? UiIcon::Close : UiIcon::SendArrow,
+                          sendBtn.x + 5, sendBtn.y + 5, 14, Color::hex(0xFFFFFF));
+        hoverInfo(sendBtn, cliAgent_.isBusy() ? "Stop CLI agent" : "Run in Pretty CLI", cliAgent_.isBusy() ? "" : "Enter");
+
+        // Scrollable Pretty Chat Feed
+        Rect chatArea(area.x, area.y + stripH + 1, area.w, std::max(0, compBox.y - (area.y + stripH) - 8));
+        renderer_.pushClip(chatArea);
+
+        int padX = 12;
+        int colW = std::max(120, chatArea.w - padX * 2 - 8);
+        int baseY = chatArea.y + 10;
+        int y = baseY - cliScrollY_;
+
+        // Direct Login / Install Setup Card (shown cleanly when not installed or not signed in)
+        if (!curStatus.installed) {
+            Rect card(chatArea.x + padX, y, colW, 102);
+            if (card.bottom() >= chatArea.y && card.y <= chatArea.bottom()) {
+                renderer_.drawRoundedRect(card, 6, theme_.inputBg, accentCol.withAlpha(160));
+                renderer_.drawTextClipped(FontRole::UIBold, std::string(curPreset.displayName) + " CLI not installed",
+                                          Rect(card.x + 10, card.y + 8, card.w - 20, 20), theme_.textBright);
+                renderer_.drawTextClipped(FontRole::Code, curPreset.installCmd,
+                                          Rect(card.x + 10, card.y + 32, card.w - 20, 18), theme_.synString);
+                if (curPreset.kind == CliAgentKind::Custom) {
+                    rCliLoginBtn_ = Rect(card.x + 10, card.y + 62, 136, 26);
+                    renderer_.drawRoundedRect(rCliLoginBtn_, 4, accentCol);
+                    renderer_.drawText(FontRole::UISmall, "Set Custom Command", rCliLoginBtn_.x + 12, rCliLoginBtn_.y + 5, Color::hex(0xFFFFFF));
+                } else {
+                    rCliCopyInstallBtn_ = Rect(card.x + 10, card.y + 62, 78, 26);
+                    rCliRunInstallBtn_  = Rect(card.x + 96, card.y + 62, std::min(138, card.w - 106), 26);
+                    renderer_.drawRoundedRect(rCliCopyInstallBtn_, 4, theme_.hoverBg, theme_.border);
+                    renderer_.drawText(FontRole::UISmall, "Copy Cmd", rCliCopyInstallBtn_.x + 11, rCliCopyInstallBtn_.y + 5, theme_.textBright);
+                    renderer_.drawRoundedRect(rCliRunInstallBtn_, 4, accentCol);
+                    renderer_.drawTextClipped(FontRole::UISmall, "Install in Terminal", Rect(rCliRunInstallBtn_.x + 10, rCliRunInstallBtn_.y + 5, rCliRunInstallBtn_.w - 16, 16), Color::hex(0xFFFFFF));
+                }
+            }
+            y += 112;
+        } else if (!curStatus.signedIn) {
+            Rect card(chatArea.x + padX, y, colW, 86);
+            if (card.bottom() >= chatArea.y && card.y <= chatArea.bottom()) {
+                renderer_.drawRoundedRect(card, 6, accentCol.withAlpha(24), accentCol);
+                renderer_.drawTextClipped(FontRole::UIBold, std::string(curPreset.displayName) + " CLI Ready - Sign In",
+                                          Rect(card.x + 10, card.y + 8, card.w - 20, 20), theme_.textBright);
+                renderer_.drawTextClipped(FontRole::UISmall, "Opens official browser OAuth login (0 MB idle RAM).",
+                                          Rect(card.x + 10, card.y + 28, card.w - 20, 18), theme_.textMuted);
+                rCliLoginBtn_ = Rect(card.x + 10, card.y + 50, std::min(190, card.w - 20), 26);
+                renderer_.drawRoundedRect(rCliLoginBtn_, 4, rCliLoginBtn_.contains(mouseX_, mouseY_) ? theme_.accentHover : accentCol);
+                int llw = renderer_.measureText(FontRole::UIBold, curPreset.loginLabel);
+                renderer_.drawText(FontRole::UIBold, curPreset.loginLabel,
+                                   rCliLoginBtn_.x + std::max(8, (rCliLoginBtn_.w - llw) / 2), rCliLoginBtn_.y + 4, Color::hex(0xFFFFFF));
+            }
+            y += 96;
+        }
+
+        auto turns = cliAgent_.turnsSnapshot();
+        if (turns.empty() && curStatus.installed && curStatus.signedIn) {
+            int cy = std::max(y + 18, chatArea.y + chatArea.h / 2 - 44);
+            int cx = chatArea.x + chatArea.w / 2;
+            Rect emblem(cx - 24, cy - 16, 48, 48);
+            renderer_.drawRoundedRect(emblem, 10, accentCol.withAlpha(38), accentCol);
+            Icons::drawUiIcon(renderer_, UiIcon::TerminalPrompt, emblem.x + 11, emblem.y + 11, 26, accentCol);
+            std::string title = std::string(curPreset.displayName) + " Prettier Ready";
+            renderer_.drawText(FontRole::UIBold, title, cx - renderer_.measureText(FontRole::UIBold, title) / 2, cy + 40, theme_.textBright);
+            std::string sub = curStatus.authSummary + "  |  0 MB idle RAM";
+            renderer_.drawText(FontRole::UISmall, sub, cx - renderer_.measureText(FontRole::UISmall, sub) / 2, cy + 62, Color::hex(0x73C991));
+            std::string hint = "Structured JSONL cards  •  Click top 'Pretty' for Live TUI";
+            renderer_.drawTextClipped(FontRole::UISmall, hint, Rect(chatArea.x + 14, cy + 82, chatArea.w - 28, 18), theme_.textMuted);
+        }
+
+        // Pixel-accurate word wrap helper for Pretty Chat cards
+        auto drawPrettyWrapped = [&](FontRole role, const std::string& text, int xPos, int maxW, Color col, int lineH) {
+            if (text.empty()) return;
+            int drawH = std::max(lineH, renderer_.fontMetrics(role).height + 3);
+            size_t p = 0;
+            while (p < text.size()) {
+                size_t end = p, lastGood = p;
+                while (end < text.size()) {
+                    size_t sp = text.find(' ', end);
+                    size_t wEnd = (sp == std::string::npos) ? text.size() : sp;
+                    if (renderer_.measureTextSpan(role, text.data() + p, wEnd - p) <= maxW) {
+                        lastGood = wEnd;
+                        end = (sp == std::string::npos) ? text.size() : (sp + 1);
+                    } else {
+                        if (lastGood == p) {
+                            size_t cEnd = p + 1;
+                            while (cEnd < wEnd && renderer_.measureTextSpan(role, text.data() + p, cEnd - p + 1) <= maxW) ++cEnd;
+                            lastGood = cEnd;
+                        }
+                        break;
+                    }
+                }
+                if (lastGood <= p) lastGood = std::min(text.size(), p + 1);
+                if (y + drawH >= chatArea.y && y <= chatArea.bottom()) {
+                    renderer_.drawTextClipped(role, text.substr(p, lastGood - p), Rect(xPos, y, maxW, drawH), col, false);
+                }
+                y += lineH;
+                p = lastGood;
+                while (p < text.size() && text[p] == ' ') ++p;
+            }
+        };
+
+        for (const auto& turn : turns) {
+            // A. User Prompt Bubble
+            int uStartY = y;
+            y += 8;
+            if (!turn.attachedFile.empty()) {
+                if (y + 16 >= chatArea.y && y <= chatArea.bottom()) {
+                    renderer_.drawTextClipped(FontRole::UISmall, "@ " + turn.attachedFile, Rect(chatArea.x + padX + 18, y, colW - 28, 16), accentCol);
+                }
+                y += 17;
+            }
+            int uTextStartY = y;
+            // Measure height first by drawing bubble after calculating? Better: draw directly on tinted panel using a small pre-pass!
+            // Simple clean bubble: draw background rect estimated or flush after wrap
+            std::vector<std::string> uLines;
+            {
+                int maxW = colW - 28;
+                size_t p = 0;
+                while (p < turn.userPrompt.size()) {
+                    size_t end = p, lastGood = p;
+                    while (end < turn.userPrompt.size()) {
+                        size_t sp = turn.userPrompt.find(' ', end);
+                        size_t wEnd = (sp == std::string::npos) ? turn.userPrompt.size() : sp;
+                        if (renderer_.measureTextSpan(FontRole::UI, turn.userPrompt.data() + p, wEnd - p) <= maxW) {
+                            lastGood = wEnd;
+                            end = (sp == std::string::npos) ? turn.userPrompt.size() : (sp + 1);
+                        } else {
+                            if (lastGood == p) {
+                                size_t cEnd = p + 1;
+                                while (cEnd < wEnd && renderer_.measureTextSpan(FontRole::UI, turn.userPrompt.data() + p, cEnd - p + 1) <= maxW) ++cEnd;
+                                lastGood = cEnd;
+                            }
+                            break;
+                        }
+                    }
+                    if (lastGood <= p) lastGood = std::min(turn.userPrompt.size(), p + 1);
+                    uLines.push_back(turn.userPrompt.substr(p, lastGood - p));
+                    p = lastGood;
+                    while (p < turn.userPrompt.size() && turn.userPrompt[p] == ' ') ++p;
+                }
+            }
+            int uBubbleH = (uTextStartY - uStartY) + static_cast<int>(uLines.size()) * 19 + 8;
+            Rect ub(chatArea.x + padX + 10, uStartY, colW - 10, uBubbleH);
+            if (ub.bottom() >= chatArea.y && ub.y <= chatArea.bottom()) {
+                renderer_.drawRoundedRect(ub, 7, theme_.inputBg, theme_.border);
+                if (!turn.attachedFile.empty()) {
+                    renderer_.drawTextClipped(FontRole::UISmall, "@ " + turn.attachedFile, Rect(ub.x + 10, ub.y + 6, ub.w - 20, 16), accentCol);
+                }
+                int uy = uTextStartY;
+                for (const auto& ul : uLines) {
+                    renderer_.drawTextClipped(FontRole::UI, ul, Rect(ub.x + 10, uy, ub.w - 20, 20), theme_.textBright, false);
+                    uy += 19;
+                }
+            }
+            y = uStartY + uBubbleH + 8;
+
+            // B. Agent Label Header
+            if (y + 18 >= chatArea.y && y <= chatArea.bottom()) {
+                renderer_.drawText(FontRole::UISmall, turn.agentName + (turn.running ? "  •  Running..." : ""),
+                                   chatArea.x + padX, y, turn.running ? theme_.warningFg : accentCol);
+            }
+            y += 18;
+
+            // C. Reasoning / Thinking Card
+            if (!turn.thinkingText.empty()) {
+                Rect thBox(chatArea.x + padX, y, colW, 24);
+                if (thBox.bottom() >= chatArea.y && thBox.y <= chatArea.bottom()) {
+                    renderer_.drawRoundedRect(thBox, 4, theme_.editorBg, theme_.border);
+                    renderer_.drawTextClipped(FontRole::UISmall, "Thought: " + turn.thinkingText, Rect(thBox.x + 8, thBox.y + 4, thBox.w - 16, 16), theme_.textMuted);
+                }
+                y += 28;
+            }
+
+            // D. Tool / Command / File Edit Activity Chips
+            for (const auto& act : turn.activities) {
+                Rect aBox(chatArea.x + padX, y, colW, 22);
+                if (aBox.bottom() >= chatArea.y && aBox.y <= chatArea.bottom()) {
+                    renderer_.drawRoundedRect(aBox, 4, theme_.editorBg, theme_.border);
+                    Color stC = act.inProgress ? theme_.warningFg : (act.ok ? Color::hex(0x73C991) : theme_.errorFg);
+                    const char* stTag = act.inProgress ? "..." : (act.ok ? "OK" : "ERR");
+                    renderer_.drawText(FontRole::UISmall, stTag, aBox.right() - 28, aBox.y + 3, stC);
+                    renderer_.drawTextClipped(FontRole::Code, "> " + act.label, Rect(aBox.x + 8, aBox.y + 3, aBox.w - 40, 16), theme_.synVariable);
+                }
+                y += 25;
+            }
+
+            // E. Prettified Markdown + Code Blocks + Colored Diffs
+            if (turn.responseMarkdown.empty() && turn.running) {
+                drawPrettyWrapped(FontRole::UI, "Working in workspace...", chatArea.x + padX, colW, theme_.textMuted, 19);
+            } else {
+                size_t pos = 0;
+                bool inCode = false;
+                std::vector<std::string> codeLines;
+                auto flushCodeBlock = [&]() {
+                    if (codeLines.empty()) return;
+                    int boxH = static_cast<int>(codeLines.size()) * 17 + 12;
+                    if (y + boxH >= chatArea.y && y <= chatArea.bottom()) {
+                        Rect cb(chatArea.x + padX, y, colW, boxH);
+                        renderer_.drawRoundedRect(cb, 5, theme_.editorBg, theme_.border);
+                        int cy = y + 6;
+                        for (const auto& cl : codeLines) {
+                            Color lc = theme_.synString;
+                            if (!cl.empty() && cl[0] == '+' && cl.rfind("+++", 0) != 0) {
+                                renderer_.drawRect(Rect(cb.x + 2, cy, cb.w - 4, 17), Color(35, 134, 54, 48));
+                                lc = Color::hex(0x73C991);
+                            } else if (!cl.empty() && cl[0] == '-' && cl.rfind("---", 0) != 0) {
+                                renderer_.drawRect(Rect(cb.x + 2, cy, cb.w - 4, 17), Color(248, 81, 73, 45));
+                                lc = Color::hex(0xF87171);
+                            } else if (cl.rfind("@@", 0) == 0) {
+                                lc = theme_.infoFg;
+                            }
+                            renderer_.drawTextClipped(FontRole::Code, cl, Rect(cb.x + 8, cy, cb.w - 16, 17), lc, false);
+                            cy += 17;
+                        }
+                    }
+                    y += boxH + 6;
+                    codeLines.clear();
+                };
+
+                while (pos <= turn.responseMarkdown.size()) {
+                    size_t nl = turn.responseMarkdown.find('\n', pos);
+                    std::string ln = (nl == std::string::npos)
+                                         ? turn.responseMarkdown.substr(pos)
+                                         : turn.responseMarkdown.substr(pos, nl - pos);
+                    if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                    pos = (nl == std::string::npos) ? turn.responseMarkdown.size() + 1 : nl + 1;
+
+                    if (ln.rfind("```", 0) == 0) {
+                        if (inCode) { flushCodeBlock(); inCode = false; }
+                        else { inCode = true; }
+                        continue;
+                    }
+                    if (inCode) {
+                        if (codeLines.size() < 40) codeLines.push_back(ln);
+                        continue;
+                    }
+                    if (ln.empty()) { y += 6; continue; }
+                    if (ln.rfind("### ", 0) == 0 || ln.rfind("## ", 0) == 0 || ln.rfind("# ", 0) == 0) {
+                        size_t hs = ln.find(' ');
+                        drawPrettyWrapped(FontRole::UIBold, hs != std::string::npos ? ln.substr(hs + 1) : ln,
+                                          chatArea.x + padX, colW, theme_.textBright, 21);
+                    } else if (ln.rfind("- ", 0) == 0 || ln.rfind("* ", 0) == 0) {
+                        if (y + 16 >= chatArea.y && y <= chatArea.bottom()) {
+                            renderer_.drawCircleFilled(chatArea.x + padX + 4, y + 9, 2, accentCol);
+                        }
+                        drawPrettyWrapped(FontRole::UI, ln.substr(2), chatArea.x + padX + 12, colW - 12, theme_.textPrimary, 19);
+                    } else if (!ln.empty() && ln[0] == '+' && ln.rfind("+++", 0) != 0) {
+                        drawPrettyWrapped(FontRole::Code, ln, chatArea.x + padX, colW, Color::hex(0x73C991), 18);
+                    } else if (!ln.empty() && ln[0] == '-' && ln.rfind("---", 0) != 0) {
+                        drawPrettyWrapped(FontRole::Code, ln, chatArea.x + padX, colW, Color::hex(0xF87171), 18);
+                    } else {
+                        drawPrettyWrapped(FontRole::UI, ln, chatArea.x + padX, colW, theme_.textPrimary, 19);
+                    }
+                }
+                flushCodeBlock();
+            }
+
+            // F. 1-Click Apply / Copy Code Action Row
+            if (!turn.proposedCode.empty()) {
+                Rect apBtn(chatArea.x + padX, y + 2, 114, 22);
+                Rect cpBtn(apBtn.right() + 6, y + 2, 74, 22);
+                if (apBtn.bottom() >= chatArea.y && apBtn.y <= chatArea.bottom()) {
+                    if (activeTab() && activeTab()->mode == TabContentMode::Code) {
+                        renderer_.drawRoundedRect(apBtn, 4, accentCol);
+                        renderer_.drawText(FontRole::UISmall, "Apply to Editor", apBtn.x + 10, apBtn.y + 3, Color::hex(0xFFFFFF));
+                    } else {
+                        apBtn = {};
+                    }
+                    renderer_.drawRoundedRect(cpBtn, 4, theme_.hoverBg, theme_.border);
+                    renderer_.drawText(FontRole::UISmall, "Copy Code", cpBtn.x + 8, cpBtn.y + 3, theme_.textBright);
+                    cliCodeHits_.push_back(CliCodeActionHit{apBtn, cpBtn, turn.proposedCode});
+                }
+                y += 30;
+            }
+            y += 10;
+        }
+
+        int totalH = (y + cliScrollY_) - baseY + 16;
+        cliMaxScrollY_ = std::max(0, totalH - chatArea.h);
+        cliScrollY_ = std::clamp(cliScrollY_, 0, cliMaxScrollY_);
+        if (cliMaxScrollY_ > 0 && chatArea.h > 40) {
+            int barH = std::max(24, chatArea.h * chatArea.h / std::max(1, totalH));
+            int barY = chatArea.y + (chatArea.h - barH) * cliScrollY_ / cliMaxScrollY_;
+            renderer_.drawRoundedRect(Rect(chatArea.right() - 6, barY, 4, barH), 2, theme_.scrollbarSlider);
+        }
+        renderer_.popClip();
+    }
+
+    // "More" Dropdown Popup (Aider, OpenCode, Set Custom CLI, Rescan)
+    if (showCliMorePopup_) {
+        int popW = std::min(210, area.w - 16);
+        int itemH = 26;
+        Rect pop(area.right() - popW - 8, area.y + stripH + 2, popW, itemH * 4 + 8);
+        if (pop.contains(mouseX_, mouseY_)) hoverCandidate_.target = {};
+        renderer_.drawRoundedRect(pop, 6, theme_.menuBg, theme_.menuBorder);
+        const char* labels[4] = {"Aider CLI", "OpenCode CLI", "Set Custom CLI...", "Rescan CLIs & Auth"};
+        for (int i = 0; i < 4; ++i) {
+            Rect ir(pop.x + 4, pop.y + 4 + i * itemH, pop.w - 8, itemH);
+            if (ir.contains(mouseX_, mouseY_)) renderer_.drawRoundedRect(ir, 4, theme_.menuHoverBg);
+            renderer_.drawTextClipped(FontRole::UI, labels[i], ir.inset(5), theme_.textBright);
+        }
+    }
+}
+
 // ============================================================================
 // Status Bar, Dropdown Menus & Command Palette
 // ============================================================================
@@ -2334,11 +4112,15 @@ void Workbench::renderStatusBar() {
     renderer_.drawLine(0, rStatusBar_.y, rStatusBar_.w, rStatusBar_.y, theme_.border);
 
     int lx = 12;
-    if (!workspace_.gitBranch().empty()) {
+    std::string gitBr = workspace_.gitBranch();
+    if (!gitBr.empty()) {
+        int gitCnt = workspace_.modifiedCount();
+        std::string brTxt = gitCnt > 0 ? (gitBr + " * " + std::to_string(gitCnt)) : gitBr;
+        int brStart = lx;
         Icons::drawUiIcon(renderer_, UiIcon::GitBranch, lx, rStatusBar_.y + 4, 14, theme_.statusBarFg);
-        hoverInfo(Rect(lx, rStatusBar_.y, 16, rStatusBar_.h), "Current Git branch");
         lx += 18;
-        lx += renderer_.drawText(FontRole::UI, workspace_.gitBranch(), lx, rStatusBar_.y + 2, theme_.statusBarFg) + 14;
+        lx += renderer_.drawText(FontRole::UI, brTxt, lx, rStatusBar_.y + 2, gitCnt > 0 ? theme_.gitModifiedFg : theme_.statusBarFg) + 14;
+        hoverInfo(Rect(brStart, rStatusBar_.y, lx - brStart - 6, rStatusBar_.h), "Source Control (click to view Git changes)", "Ctrl+Shift+G");
     }
 
     // Diagnostics Errors & Warnings count
@@ -2367,6 +4149,8 @@ void Workbench::renderStatusBar() {
                           t->image.width, t->image.height,
                           formatByteSize(t->image.fileBytes).c_str());
             rightInfo = ibuf;
+        } else if (t->mode == TabContentMode::ExtensionDetail) {
+            rightInfo = "OpenVSX Extension   " + t->extItem.id + "   Safe Mode (0 MB RAM)";
         } else {
             TextPos tp = t->doc->offsetToPos(t->doc->primaryCursor().head);
             char cbuf[196];
@@ -2520,6 +4304,8 @@ void Workbench::renderCommandPalette() {
         placeholder = "Paste API Key for " + std::string(AgentPanel::presets()[static_cast<size_t>(agent_.providerIndex())].providerName) + " (Ctrl+V, Enter)";
     } else if (paletteMode_ == PaletteMode::ModelNamePrompt) {
         placeholder = "Enter model ID and press Enter";
+    } else if (paletteMode_ == PaletteMode::CustomCliPrompt) {
+        placeholder = "Enter CLI command (e.g. mycli -p {prompt}) and press Enter";
     }
 
     int itemH = 26;
@@ -2731,6 +4517,32 @@ void Workbench::onMouseMove(const PlatformEvent& ev) {
 void Workbench::onMouseDown(const PlatformEvent& ev) {
     cursorBlinkOn_ = true;
 
+    // 0. Mandatory Publisher Trust Security Modal Intercepts All Clicks First!
+    if (showTrustModal_) {
+        if (!rTrustModalBox_.contains(ev.x, ev.y) || rTrustCancelBtn_.contains(ev.x, ev.y)) {
+            showTrustModal_ = false;
+            statusToast_ = "Installation cancelled (nothing downloaded).";
+            return;
+        }
+        if (rTrustRememberBox_.contains(ev.x, ev.y)) {
+            trustRememberPublisher_ = !trustRememberPublisher_;
+            return;
+        }
+        if (rTrustRepoBtn_.contains(ev.x, ev.y) && pendingTrustItem_.repoUrl.rfind("http", 0) == 0) {
+            Platform::openExternalUrl(pendingTrustItem_.repoUrl);
+            return;
+        }
+        if (rTrustConfirmBtn_.contains(ev.x, ev.y)) {
+            MarketplaceItem approved = pendingTrustItem_;
+            bool remember = trustRememberPublisher_;
+            showTrustModal_ = false;
+            extensions_.installConfirmed(approved, remember);
+            statusToast_ = "Downloading & verifying " + approved.displayName + "...";
+            return;
+        }
+        return;
+    }
+
     // 1. Open Dropdown Menu Clicks
     if (openMenuIdx_ >= 0) {
         if (openMenuBox_.contains(ev.x, ev.y)) {
@@ -2817,6 +4629,12 @@ void Workbench::onMouseDown(const PlatformEvent& ev) {
                 showLeftSidebar_ = true;
                 activityTab_ = static_cast<ActivityTab>(idx);
                 if (activityTab_ == ActivityTab::Search) focus_ = FocusTarget::SidebarSearchInput;
+                else if (activityTab_ == ActivityTab::SourceControl) {
+                    workspace_.refreshGitStatus();
+                } else if (activityTab_ == ActivityTab::Extensions) {
+                    focus_ = FocusTarget::ExtensionsSearchInput;
+                    extensions_.loadPopularCatalog();
+                }
             }
             buildMenus();
         } else if (rActivityBar_.h >= ACTIVITY_SLOT_HEIGHT * (ACTIVITY_COUNT + 1) &&
@@ -2912,36 +4730,328 @@ void Workbench::onMouseDown(const PlatformEvent& ev) {
                     openFileInTab(h.filePath, static_cast<int>(h.line), static_cast<int>(h.col));
                 }
             }
+        } else if (activityTab_ == ActivityTab::SourceControl) {
+            if (!rScmRefreshBtn_.isEmpty() && rScmRefreshBtn_.contains(ev.x, ev.y)) {
+                workspace_.refreshGitStatus();
+                statusToast_ = "Refreshing Git status...";
+                return;
+            }
+            if (!rScmCommitInput_.isEmpty() && rScmCommitInput_.contains(ev.x, ev.y)) {
+                focus_ = FocusTarget::GitCommitInput;
+                return;
+            }
+            if (!rScmCommitBtn_.isEmpty() && rScmCommitBtn_.contains(ev.x, ev.y)) {
+                if (!gitCommitMsg_.empty()) {
+                    workspace_.gitCommit(gitCommitMsg_);
+                    gitCommitMsg_.clear();
+                    statusToast_ = "Committing staged changes...";
+                } else {
+                    focus_ = FocusTarget::GitCommitInput;
+                    statusToast_ = "Type a commit message first";
+                }
+                return;
+            }
+            if (!rScmBranchHdr_.isEmpty() && rScmBranchHdr_.contains(ev.x, ev.y)) {
+                scmBranchesExpanded_ = !scmBranchesExpanded_;
+                return;
+            }
+            if (!rScmStageAllBtn_.isEmpty() && rScmStageAllBtn_.contains(ev.x, ev.y)) {
+                workspace_.gitStageAll();
+                statusToast_ = "Staging all changes...";
+                return;
+            }
+            if (!rScmUnstageAllBtn_.isEmpty() && rScmUnstageAllBtn_.contains(ev.x, ev.y)) {
+                workspace_.gitUnstageAll();
+                statusToast_ = "Unstaging all changes...";
+                return;
+            }
+            for (const auto& bh : scmBranchHits_) {
+                if (bh.first.contains(ev.x, ev.y)) {
+                    workspace_.gitCheckoutBranch(bh.second);
+                    scmBranchesExpanded_ = false;
+                    statusToast_ = "Switching branch to " + bh.second + "...";
+                    return;
+                }
+            }
+            for (const auto& fh : scmFileHits_) {
+                if (fh.actionBtn.contains(ev.x, ev.y)) {
+                    if (fh.staged) workspace_.gitUnstageFile(fh.relPath);
+                    else workspace_.gitStageFile(fh.relPath);
+                    return;
+                }
+                if (fh.row.contains(ev.x, ev.y)) {
+                    if (Platform::fileExists(fh.fullPath)) openFileInTab(fh.fullPath);
+                    return;
+                }
+            }
+            return;
         } else if (activityTab_ == ActivityTab::RunDebug) {
             if (Rect(area.x + 14, area.y + 40, area.w - 28, 30).contains(ev.x, ev.y)) executeCommand("run.activeFile");
             if (Rect(area.x + 14, area.y + 80, area.w - 28, 30).contains(ev.x, ev.y)) executeCommand("run.buildTask");
         } else if (activityTab_ == ActivityTab::Extensions) {
-            int y = area.y + 60;
-            for (int i = 0; i < 3; ++i) {
-                if (Rect(area.x + 10, y, area.w - 20, 26).contains(ev.x, ev.y)) {
-                    themeIndex_ = i;
-                    theme_ = (i == 1) ? Theme::darkClassicPlus() : (i == 2) ? Theme::lightModern() : Theme::darkModern();
+            if (rExtVsixBtn_.contains(ev.x, ev.y)) { executeCommand("ext.installVsix"); return; }
+            if (rExtSearchBox_.contains(ev.x, ev.y)) { focus_ = FocusTarget::ExtensionsSearchInput; return; }
+            if (rExtTabMarket_.contains(ev.x, ev.y)) { extViewTab_ = 0; extScroll_ = 0; return; }
+            if (rExtTabInst_.contains(ev.x, ev.y))   { extViewTab_ = 1; extScroll_ = 0; return; }
+            if (rExtTabThemes_.contains(ev.x, ev.y)) { extViewTab_ = 2; extScroll_ = 0; return; }
+
+            for (const auto& hit : extHits_) {
+                if (hit.id == "__builtin_theme__" && hit.actionBtn.contains(ev.x, ev.y)) {
+                    int i = std::atoi(hit.themeJsonPath.c_str());
+                    themeIndex_ = std::clamp(i, 0, 2);
+                    theme_ = (themeIndex_ == 1) ? Theme::darkClassicPlus() :
+                             (themeIndex_ == 2) ? Theme::lightModern() : Theme::darkModern();
+                    activeThemeExtId_.clear();
                     renderer_.invalidateAll();
                     saveSettings();
                     return;
                 }
-                y += 32;
-            }
-            if (Rect(area.x + 10, y + 6, area.w - 20, 28).contains(ev.x, ev.y)) {
-                executeCommand("theme.loadJson");
+                if (hit.id == "__ext_theme__" && hit.actionBtn.contains(ev.x, ev.y)) {
+                    Theme loaded;
+                    if (extensions_.loadExtensionTheme(hit.themeJsonPath, loaded)) {
+                        themeIndex_ = -1;
+                        theme_ = loaded;
+                        activeThemeExtId_ = hit.ownerExtId;
+                        renderer_.invalidateAll();
+                        statusToast_ = "Applied Theme: " + loaded.name;
+                    }
+                    return;
+                }
+                if (hit.id == "__import_json__" && hit.actionBtn.contains(ev.x, ev.y)) {
+                    executeCommand("theme.loadJson");
+                    return;
+                }
+                if (extViewTab_ == 0 && hit.marketIdx >= 0) {
+                    auto results = extensions_.searchResultsSnapshot();
+                    if (hit.marketIdx < static_cast<int>(results.size())) {
+                        if (hit.actionBtn.contains(ev.x, ev.y)) {
+                            // ALWAYS open Mandatory "I Trust This Publisher" confirmation modal before downloading!
+                            pendingTrustItem_ = results[static_cast<size_t>(hit.marketIdx)];
+                            trustRememberPublisher_ = false;
+                            showTrustModal_ = true;
+                            return;
+                        }
+                        if (hit.card.contains(ev.x, ev.y)) {
+                            // Open VS Code-style Extension Detail & README tab!
+                            openExtensionDetailTab(results[static_cast<size_t>(hit.marketIdx)]);
+                            return;
+                        }
+                    }
+                }
+                if (extViewTab_ == 1) {
+                    if (!hit.secondaryBtn.isEmpty() && hit.secondaryBtn.contains(ev.x, ev.y) && !hit.themeJsonPath.empty()) {
+                        Theme loaded;
+                        if (extensions_.loadExtensionTheme(hit.themeJsonPath, loaded)) {
+                            themeIndex_ = -1;
+                            theme_ = loaded;
+                            activeThemeExtId_ = hit.id;
+                            renderer_.invalidateAll();
+                            statusToast_ = "Applied Theme: " + loaded.name;
+                        }
+                        return;
+                    }
+                    if (hit.actionBtn.contains(ev.x, ev.y)) {
+                        uninstallExtensionWithThemeReset(hit.id, hit.id);
+                        return;
+                    }
+                    if (hit.card.contains(ev.x, ev.y)) {
+                        InstalledExtension inst;
+                        if (extensions_.findInstalled(hit.id, inst)) {
+                            MarketplaceItem m;
+                            m.id = inst.id;
+                            m.publisher = inst.publisher;
+                            size_t dot = inst.id.find('.');
+                            m.name = (dot != std::string::npos) ? inst.id.substr(dot + 1) : inst.id;
+                            m.displayName = inst.displayName;
+                            m.version = inst.version;
+                            m.verifiedPublisher = inst.verifiedPublisher;
+                            m.repoUrl = "https://open-vsx.org/extension/" + m.publisher + "/" + m.name;
+                            ExtensionManager::evaluateItemSecurity(m);
+                            openExtensionDetailTab(m);
+                        }
+                        return;
+                    }
+                }
             }
         }
         return;
     }
 
-    // 7. Right AI Agent Sidebar
+    // 7. Right AI Agent Sidebar (API Mode + CLI Agent Prettier + Live TUI)
     if (showRightAgent_ && rRightAgent_.contains(ev.x, ev.y)) {
         int hdrH = 34;
-        if (Rect(rRightAgent_.x + 8, rRightAgent_.y + 6, 22, 22).contains(ev.x, ev.y)) { showAgentHistory_ = !showAgentHistory_; return; }
-        if (Rect(rRightAgent_.right() - 88, rRightAgent_.y + 6, 36, 22).contains(ev.x, ev.y)) { executeCommand("agent.setKey"); return; }
-        if (Rect(rRightAgent_.right() - 48, rRightAgent_.y + 6, 20, 22).contains(ev.x, ev.y)) { agent_.newConversation(); showAgentHistory_ = false; return; }
-        if (Rect(rRightAgent_.right() - 26, rRightAgent_.y + 6, 20, 22).contains(ev.x, ev.y)) { executeCommand("view.toggleAgent"); return; }
+        if (Rect(rRightAgent_.x + 8, rRightAgent_.y + 6, 22, 22).contains(ev.x, ev.y)) {
+            if (agentCliMode_) {
+                cliAgent_.scanInstalledClis();
+                statusToast_ = "Rescanned Codex / Gemini / Claude CLIs & login status";
+            } else {
+                showAgentHistory_ = !showAgentHistory_;
+            }
+            return;
+        }
+        if (rAgentModeApi_.contains(ev.x, ev.y)) {
+            agentCliMode_ = false;
+            showCliMorePopup_ = false;
+            if (focus_ == FocusTarget::CliTui) focus_ = FocusTarget::AgentInput;
+            return;
+        }
+        if (rAgentModeCli_.contains(ev.x, ev.y)) {
+            agentCliMode_ = true;
+            showModelPopup_ = false;
+            showAgentHistory_ = false;
+            cliAgent_.scanInstalledClis();
+            return;
+        }
+        if (!rAgentPrettyBtn_.isEmpty() && rAgentPrettyBtn_.contains(ev.x, ev.y)) {
+            executeCommand("agent.prettyCli");
+            return;
+        }
+        if (!rAgentKeyBtn_.isEmpty() && rAgentKeyBtn_.contains(ev.x, ev.y)) {
+            executeCommand("agent.setKey");
+            return;
+        }
+        if (rAgentNewBtn_.contains(ev.x, ev.y)) {
+            if (agentCliMode_) {
+                cliAgent_.newSession();
+                if (!cliPrettyMode_) {
+                    cliAgent_.restartTui(workspace_.hasFolder() ? workspace_.rootPath() : Platform::getCurrentWorkingDir(), 60, 24, false);
+                }
+                statusToast_ = "Started fresh CLI agent session";
+            } else {
+                agent_.newConversation();
+                showAgentHistory_ = false;
+            }
+            return;
+        }
+        if (rAgentCloseBtn_.contains(ev.x, ev.y)) {
+            executeCommand("view.toggleAgent");
+            return;
+        }
 
+        // ---- CLI Agent Prettier & Live TUI Clicks ----
+        if (agentCliMode_) {
+            const int stripH = 30;
+            if (showCliMorePopup_) {
+                int popW = std::min(210, rRightAgent_.w - 18);
+                int itemH = 26;
+                Rect pop(rRightAgent_.right() - popW - 9, rRightAgent_.y + hdrH + stripH + 3, popW, itemH * 4 + 8);
+                if (pop.contains(ev.x, ev.y)) {
+                    int idx = (ev.y - (pop.y + 4)) / itemH;
+                    showCliMorePopup_ = false;
+                    if (idx == 0) { cliAgent_.setActivePresetIndex(3); cliAgent_.stopTui(); }
+                    else if (idx == 1) { cliAgent_.setActivePresetIndex(4); cliAgent_.stopTui(); }
+                    else if (idx == 2) { cliAgent_.setActivePresetIndex(5); executeCommand("agent.customCli"); }
+                    else if (idx == 3) { cliAgent_.scanInstalledClis(); statusToast_ = "Rescanned CLIs & auth"; }
+                    return;
+                }
+                showCliMorePopup_ = false;
+            }
+
+            if (rCliTabCodex_.contains(ev.x, ev.y))  { cliAgent_.setActivePresetIndex(0); cliAgent_.stopTui(); cliScrollY_ = 0; return; }
+            if (rCliTabGemini_.contains(ev.x, ev.y)) { cliAgent_.setActivePresetIndex(1); cliAgent_.stopTui(); cliScrollY_ = 0; return; }
+            if (rCliTabClaude_.contains(ev.x, ev.y)) { cliAgent_.setActivePresetIndex(2); cliAgent_.stopTui(); cliScrollY_ = 0; return; }
+            if (rCliTabMore_.contains(ev.x, ev.y))   { showCliMorePopup_ = !showCliMorePopup_; return; }
+
+            const auto& curPreset = CliAgentManager::presets()[static_cast<size_t>(cliAgent_.activePresetIndex())];
+            std::string cwd = workspace_.hasFolder() ? workspace_.rootPath() : Platform::getCurrentWorkingDir();
+
+            if (!rCliCopyInstallBtn_.isEmpty() && rCliCopyInstallBtn_.contains(ev.x, ev.y)) {
+                platform_.setClipboardText(curPreset.installCmd);
+                statusToast_ = "Copied: " + std::string(curPreset.installCmd);
+                return;
+            }
+            if (!rCliRunInstallBtn_.isEmpty() && rCliRunInstallBtn_.contains(ev.x, ev.y)) {
+                showBottomPanel_ = true;
+                bottomTab_ = BottomPanelTab::Terminal;
+                if (terminals_.count() == 0) terminals_.createTerminal("", cwd);
+                if (auto* s = terminals_.activeSession()) {
+                    s->sendText(std::string(curPreset.installCmd) + "\r");
+                }
+                focus_ = FocusTarget::Terminal;
+                statusToast_ = "Running install in Integrated Terminal...";
+                return;
+            }
+            if (!rCliLoginBtn_.isEmpty() && rCliLoginBtn_.contains(ev.x, ev.y)) {
+                if (curPreset.kind == CliAgentKind::Custom) {
+                    executeCommand("agent.customCli");
+                } else {
+                    // Launch official browser OAuth login (e.g. "codex login" for ChatGPT, "gemini" for Google, "claude" for Claude)
+                    cliPrettyMode_ = false;
+                    cliAgent_.restartTui(cwd, 60, 24, true);
+                    focus_ = FocusTarget::CliTui;
+                    statusToast_ = "Complete login in browser/TUI, then click 'Pretty Chat'";
+                }
+                return;
+            }
+
+            if (!cliPrettyMode_) {
+                if (!rCliTuiFileBtn_.isEmpty() && rCliTuiFileBtn_.contains(ev.x, ev.y)) {
+                    if (auto* s = cliAgent_.tuiSession()) {
+                        if (activeTab() && !activeTab()->doc->filePath().empty()) {
+                            s->sendText(workspace_.toRelativePath(activeTab()->doc->filePath()) + " ");
+                        }
+                    }
+                    focus_ = FocusTarget::CliTui;
+                    return;
+                }
+                if (!rCliTuiCtrlCBtn_.isEmpty() && rCliTuiCtrlCBtn_.contains(ev.x, ev.y)) {
+                    if (auto* s = cliAgent_.tuiSession()) s->sendText("\x03");
+                    return;
+                }
+                if (!rCliTuiRestartBtn_.isEmpty() && rCliTuiRestartBtn_.contains(ev.x, ev.y)) {
+                    cliAgent_.restartTui(cwd, 60, 24, false);
+                    focus_ = FocusTarget::CliTui;
+                    return;
+                }
+                if (!rCliTuiPrettyBtn_.isEmpty() && rCliTuiPrettyBtn_.contains(ev.x, ev.y)) {
+                    cliPrettyMode_ = true;
+                    cliAgent_.scanInstalledClis();
+                    focus_ = FocusTarget::AgentInput;
+                    return;
+                }
+                if (rCliTuiArea_.contains(ev.x, ev.y)) {
+                    focus_ = FocusTarget::CliTui;
+                }
+                return;
+            }
+
+            // Pretty Chat Mode: Composer & Code Action clicks
+            int compH = 96;
+            Rect compBox(rRightAgent_.x + 11, rRightAgent_.bottom() - compH - 10, rRightAgent_.w - 22, compH);
+            if (compBox.contains(ev.x, ev.y)) {
+                if (rCliAttachChip_.contains(ev.x, ev.y)) { cliAttachActiveFile_ = !cliAttachActiveFile_; return; }
+                if (rCliAutoBtn_.contains(ev.x, ev.y)) {
+                    cliAgent_.setAutoApprove(!cliAgent_.autoApprove());
+                    statusToast_ = cliAgent_.autoApprove() ? "CLI Mode: Auto-Edit enabled" : "CLI Mode: Safe Read-Only";
+                    return;
+                }
+                Rect sendBtn(compBox.right() - 32, compBox.bottom() - 30, 24, 24);
+                if (sendBtn.contains(ev.x, ev.y)) {
+                    if (cliAgent_.isBusy()) cliAgent_.cancelActiveTurn();
+                    else sendAgentOrCliPrompt();
+                    return;
+                }
+                focus_ = FocusTarget::AgentInput;
+                return;
+            }
+
+            for (const auto& h : cliCodeHits_) {
+                if (!h.applyBtn.isEmpty() && h.applyBtn.contains(ev.x, ev.y) && activeTab() && activeTab()->mode == TabContentMode::Code) {
+                    activeTab()->doc->selectAll();
+                    activeTab()->doc->pasteText(h.code);
+                    statusToast_ = "Applied CLI code block to " + activeTab()->doc->displayName() + " (Ctrl+Z to undo)";
+                    return;
+                }
+                if (!h.copyBtn.isEmpty() && h.copyBtn.contains(ev.x, ev.y)) {
+                    platform_.setClipboardText(h.code);
+                    statusToast_ = "Copied code block to clipboard";
+                    return;
+                }
+            }
+            return;
+        }
+
+        // ---- Existing API Mode Clicks ----
         int compH = 92;
         Rect compBox(rRightAgent_.x + 10, rRightAgent_.bottom() - compH - 10, rRightAgent_.w - 20, compH);
 
@@ -2964,15 +5074,8 @@ void Workbench::onMouseDown(const PlatformEvent& ev) {
         if (compBox.contains(ev.x, ev.y)) {
             Rect sendBtn(compBox.right() - 32, compBox.bottom() - 30, 24, 24);
             if (sendBtn.contains(ev.x, ev.y)) {
-                if (agent_.isBusy()) {
-                    agent_.cancelRequest();
-                } else if (!agentInput_.empty()) {
-                    std::string fn = activeTab() ? activeTab()->doc->displayName() : "";
-                    std::string code = activeTab() ? activeTab()->doc->getTextRange(0, std::min<size_t>(activeTab()->doc->totalBytes(), 12000)) : "";
-                    agent_.sendPrompt(agentInput_, fn, code);
-                    agentInput_.clear();
-                    showAgentHistory_ = false;
-                }
+                if (agent_.isBusy()) agent_.cancelRequest();
+                else sendAgentOrCliPrompt();
                 return;
             }
             if (rAgentModelButton_.contains(ev.x, ev.y)) {
@@ -2990,15 +5093,15 @@ void Workbench::onMouseDown(const PlatformEvent& ev) {
                 showAgentHistory_ = false;
                 return;
             }
+            auto hist = agent_.nonEmptyConversations();
             int idx = (ev.y - (chatArea.y + 70)) / 28;
-            if (idx >= 0 && idx < agent_.conversationCount()) {
-                agent_.setActiveConversation(idx);
+            if (idx >= 0 && idx < static_cast<int>(hist.size())) {
+                agent_.setActiveConversation(hist[static_cast<size_t>(idx)].first);
                 showAgentHistory_ = false;
             }
             return;
         }
 
-        // Check click on [Apply Code to Editor] button in assistant response
         if (!showAgentHistory_ && activeTab() && chatArea.contains(ev.x, ev.y)) {
             auto msgs = agent_.activeMessagesSnapshot();
             for (auto it = msgs.rbegin(); it != msgs.rend(); ++it) {
@@ -3063,7 +5166,9 @@ void Workbench::onMouseDown(const PlatformEvent& ev) {
 
     // 9. Status Bar Clicks
     if (rStatusBar_.contains(ev.x, ev.y)) {
-        if (ev.x < 190) {
+        if (!workspace_.gitBranch().empty() && ev.x < 105) {
+            executeCommand("view.scm");
+        } else if (ev.x < 210) {
             showBottomPanel_ = true;
             bottomTab_ = BottomPanelTab::Problems;
         } else if (activeTab() && ev.x > rStatusBar_.right() - 180) {
@@ -3157,6 +5262,74 @@ void Workbench::onMouseDown(const PlatformEvent& ev) {
             return;
         }
 
+        if (ev.button == MouseButton::Left && tab->mode == TabContentMode::ExtensionDetail) {
+            if (tab->extSubTabDetails.contains(ev.x, ev.y))   { tab->extSubTab = 0; tab->extScrollPx = 0; return; }
+            if (tab->extSubTabFeatures.contains(ev.x, ev.y))  { tab->extSubTab = 1; tab->extScrollPx = 0; return; }
+            if (tab->extSubTabChangelog.contains(ev.x, ev.y)) { tab->extSubTab = 2; tab->extScrollPx = 0; return; }
+
+            if (tab->extInstallBtn.contains(ev.x, ev.y)) {
+                if (extensions_.isInstalled(tab->extItem.id)) {
+                    uninstallExtensionWithThemeReset(tab->extItem.id, tab->extItem.displayName);
+                } else {
+                    ExtensionDetails det = extensions_.getExtensionDetails(tab->extItem.id);
+                    pendingTrustItem_ = (det.loaded && !det.item.id.empty()) ? det.item : tab->extItem;
+                    trustRememberPublisher_ = false;
+                    showTrustModal_ = true;
+                }
+                return;
+            }
+            if (!tab->extApplyThemeBtn.isEmpty() && tab->extApplyThemeBtn.contains(ev.x, ev.y)) {
+                InstalledExtension inst;
+                if (extensions_.findInstalled(tab->extItem.id, inst) && !inst.themes.empty()) {
+                    Theme loaded;
+                    if (extensions_.loadExtensionTheme(inst.themes[0].jsonPath, loaded)) {
+                        themeIndex_ = -1;
+                        theme_ = loaded;
+                        activeThemeExtId_ = tab->extItem.id;
+                        renderer_.invalidateAll();
+                        statusToast_ = "Applied Theme: " + loaded.name;
+                    }
+                }
+                return;
+            }
+            for (const auto& th : tab->extThemeApplyHits) {
+                if (th.first.contains(ev.x, ev.y)) {
+                    Theme loaded;
+                    if (extensions_.loadExtensionTheme(th.second, loaded)) {
+                        themeIndex_ = -1;
+                        theme_ = loaded;
+                        activeThemeExtId_ = tab->extItem.id;
+                        renderer_.invalidateAll();
+                        statusToast_ = "Applied Theme: " + loaded.name;
+                    }
+                    return;
+                }
+            }
+            if (!tab->extOpenFolderBtn.isEmpty() && tab->extOpenFolderBtn.contains(ev.x, ev.y)) {
+                InstalledExtension inst;
+                if (extensions_.findInstalled(tab->extItem.id, inst) && !inst.installDir.empty()) {
+                    Platform::openExternalUrl(inst.installDir);
+                }
+                return;
+            }
+            if (!tab->extRepoBtn.isEmpty() && tab->extRepoBtn.contains(ev.x, ev.y)) {
+                ExtensionDetails det = extensions_.getExtensionDetails(tab->extItem.id);
+                const std::string& repo = (det.loaded && !det.item.repoUrl.empty()) ? det.item.repoUrl : tab->extItem.repoUrl;
+                if (repo.rfind("http", 0) == 0) Platform::openExternalUrl(repo);
+                return;
+            }
+            if (!tab->extLicenseBtn.isEmpty() && tab->extLicenseBtn.contains(ev.x, ev.y)) {
+                ExtensionDetails det = extensions_.getExtensionDetails(tab->extItem.id);
+                if (det.license.rfind("http", 0) == 0) Platform::openExternalUrl(det.license);
+                return;
+            }
+            if (!tab->extMarketBtn.isEmpty() && tab->extMarketBtn.contains(ev.x, ev.y)) {
+                Platform::openExternalUrl("https://open-vsx.org/extension/" + tab->extItem.publisher + "/" + tab->extItem.name);
+                return;
+            }
+            return;
+        }
+
         if (ev.button != MouseButton::Left || tab->mode != TabContentMode::Code) return;
         if (pane.horizontalTrack.contains(ev.x, ev.y)) {
             activeDrag_ = DragSplitter::HorizontalScroll;
@@ -3214,13 +5387,13 @@ void Workbench::onMouseDown(const PlatformEvent& ev) {
 }
 
 void Workbench::onMouseDoubleClick(const PlatformEvent& ev) {
-    if (paletteMode_ != PaletteMode::Closed || openMenuIdx_ >= 0 ||
+    if (showTrustModal_ || paletteMode_ != PaletteMode::Closed || openMenuIdx_ >= 0 ||
         (showFindBar_ && findOverlayRect(rEditorArea_).contains(ev.x, ev.y))) return;
     int paneIndex = paneIndexAt(ev.x, ev.y);
     if (paneIndex < 0) return;
     EditorTab* tab = tabInPane(paneIndex);
     const Rect& text = editorPanes_[paneIndex].text;
-    if (tab && text.contains(ev.x, ev.y)) {
+    if (tab && tab->mode == TabContentMode::Code && text.contains(ev.x, ev.y)) {
         secondaryFocused_ = paneIndex == 1;
         size_t line = 0, col = 0;
         tab->doc->selectWordAt(mouseToDocOffset(*tab, text, ev.x, ev.y, line, col));
@@ -3236,6 +5409,7 @@ void Workbench::onMouseUp(const PlatformEvent&) {
 }
 
 void Workbench::onMouseWheel(const PlatformEvent& ev) {
+    if (showTrustModal_) return;
     if (openMenuIdx_ >= 0) {
         if (openMenuBox_.contains(ev.x, ev.y)) {
             menuScrollOffset_ = std::clamp(menuScrollOffset_ - ev.wheelDeltaY / 2, 0, menuScrollLimit_);
@@ -3249,10 +5423,16 @@ void Workbench::onMouseWheel(const PlatformEvent& ev) {
     if (rLeftSidebar_.contains(ev.x, ev.y)) {
         if (activityTab_ == ActivityTab::Explorer) explorerScroll_ = std::max(0, explorerScroll_ + steps);
         else if (activityTab_ == ActivityTab::Search) searchResultsScroll_ = std::max(0, searchResultsScroll_ + steps);
+        else if (activityTab_ == ActivityTab::SourceControl) scmScroll_ = std::clamp(scmScroll_ + steps * 24, 0, scmMaxScroll_);
+        else if (activityTab_ == ActivityTab::Extensions) extScroll_ = std::max(0, extScroll_ + steps * 24);
         return;
     }
     if (rRightAgent_.contains(ev.x, ev.y)) {
-        agentScrollY_ = std::max(0, agentScrollY_ + steps * 18);
+        if (agentCliMode_ && cliPrettyMode_) {
+            cliScrollY_ = std::clamp(cliScrollY_ + steps * 28, 0, cliMaxScrollY_);
+        } else {
+            agentScrollY_ = std::max(0, agentScrollY_ + steps * 18);
+        }
         return;
     }
 
@@ -3269,6 +5449,10 @@ void Workbench::onMouseWheel(const PlatformEvent& ev) {
     }
     if (tab->mode == TabContentMode::MarkdownPreview) {
         view.topLine = std::clamp(view.topLine + steps, 0, static_cast<int>(tab->doc->lineCount() - 1));
+        return;
+    }
+    if (tab->mode == TabContentMode::ExtensionDetail) {
+        tab->extScrollPx = std::clamp(tab->extScrollPx + steps * 36, 0, tab->extMaxScrollPx);
         return;
     }
     if ((ev.mods & Mod_Ctrl) && vertical) {
@@ -3354,16 +5538,24 @@ void Workbench::onKeyDown(const PlatformEvent& ev) {
     cursorBlinkOn_ = true;
 
     if (ev.key == Key_Escape) {
+        if (showTrustModal_)   { showTrustModal_ = false; statusToast_ = "Installation cancelled."; return; }
         if (openMenuIdx_ >= 0) { openMenuIdx_ = -1; return; }
         if (showModelPopup_)   { showModelPopup_ = false; return; }
+        if (showCliMorePopup_) { showCliMorePopup_ = false; return; }
         if (paletteMode_ != PaletteMode::Closed) { paletteMode_ = PaletteMode::Closed; focus_ = FocusTarget::Editor; return; }
         if (showAutocomplete_) { showAutocomplete_ = false; return; }
         if (showFindBar_)      { showFindBar_ = false; focus_ = FocusTarget::Editor; return; }
+        if (focus_ == FocusTarget::CliTui) {
+            if (auto* s = cliAgent_.tuiSession()) s->sendText("\x1B");
+            return;
+        }
         if (activeTab() && activeTab()->doc->cursors().size() > 1) {
             activeTab()->doc->setSingleCursor(activeTab()->doc->primaryCursor().head, false);
             return;
         }
     }
+
+    if (showTrustModal_) return;
 
     if (handleGlobalShortcuts(ev.key, ev.mods)) return;
 
@@ -3427,18 +5619,34 @@ void Workbench::onKeyDown(const PlatformEvent& ev) {
                 agent_.setModelName(val);
                 agent_.saveConfig();
                 statusToast_ = "Active AI Model: " + val;
+            } else if (mode == PaletteMode::CustomCliPrompt && !val.empty()) {
+                cliAgent_.setCustomCommand(val);
+                cliAgent_.setActivePresetIndex(5);
+                agentCliMode_ = true;
+                showRightAgent_ = true;
+                statusToast_ = "Custom CLI configured: " + val;
             }
         }
         return;
     }
 
-    // 2. Terminal Input Focus
+    // 2. Terminal & Live CLI TUI Input Focus
     if (focus_ == FocusTarget::Terminal) {
         if ((ev.mods & Mod_Ctrl) && (ev.mods & Mod_Shift) && ev.key == 'V') {
             if (auto* s = terminals_.activeSession()) s->sendText(platform_.getClipboardText());
             return;
         }
         if (auto* s = terminals_.activeSession()) {
+            s->sendKey(ev.key, ev.mods);
+        }
+        return;
+    }
+    if (focus_ == FocusTarget::CliTui) {
+        if ((ev.mods & Mod_Ctrl) && (ev.mods & Mod_Shift) && ev.key == 'V') {
+            if (auto* s = cliAgent_.tuiSession()) s->sendText(platform_.getClipboardText());
+            return;
+        }
+        if (auto* s = cliAgent_.tuiSession()) {
             s->sendKey(ev.key, ev.mods);
         }
         return;
@@ -3502,15 +5710,35 @@ void Workbench::onKeyDown(const PlatformEvent& ev) {
         return;
     }
 
+    if (focus_ == FocusTarget::ExtensionsSearchInput) {
+        if (ev.key == Key_Enter) {
+            extViewTab_ = 0;
+            extScroll_ = 0;
+            extensions_.searchMarketplace(extSearchQuery_);
+            return;
+        }
+        if (editSimpleBox(extSearchQuery_) && extSearchQuery_.empty()) {
+            extensions_.searchMarketplace("");
+        }
+        return;
+    }
+
+    if (focus_ == FocusTarget::GitCommitInput) {
+        if (ev.key == Key_Enter && (ev.mods & Mod_Ctrl)) {
+            if (!gitCommitMsg_.empty()) {
+                workspace_.gitCommit(gitCommitMsg_);
+                gitCommitMsg_.clear();
+                statusToast_ = "Committing staged changes...";
+            }
+            return;
+        }
+        editSimpleBox(gitCommitMsg_);
+        return;
+    }
+
     if (focus_ == FocusTarget::AgentInput) {
         if (ev.key == Key_Enter && !(ev.mods & Mod_Shift)) {
-            if (!agentInput_.empty() && !agent_.isBusy()) {
-                std::string fn = activeTab() ? activeTab()->doc->displayName() : "";
-                std::string code = activeTab() ? activeTab()->doc->getTextRange(0, std::min<size_t>(activeTab()->doc->totalBytes(), 12000)) : "";
-                agent_.sendPrompt(agentInput_, fn, code);
-                agentInput_.clear();
-                showAgentHistory_ = false;
-            }
+            sendAgentOrCliPrompt();
             return;
         }
         if (ev.key == Key_Enter && (ev.mods & Mod_Shift)) {
@@ -3525,6 +5753,13 @@ void Workbench::onKeyDown(const PlatformEvent& ev) {
     if (EditorTab* tab = activeTab()) {
         if (tab->mode == TabContentMode::Code) {
             handleEditorKeyDown(*tab, ev.key, ev.mods);
+        } else if (tab->mode == TabContentMode::ExtensionDetail) {
+            if (ev.key == Key_Down)     tab->extScrollPx = std::clamp(tab->extScrollPx + 40, 0, tab->extMaxScrollPx);
+            else if (ev.key == Key_Up)  tab->extScrollPx = std::clamp(tab->extScrollPx - 40, 0, tab->extMaxScrollPx);
+            else if (ev.key == Key_PageDown) tab->extScrollPx = std::clamp(tab->extScrollPx + 260, 0, tab->extMaxScrollPx);
+            else if (ev.key == Key_PageUp)   tab->extScrollPx = std::clamp(tab->extScrollPx - 260, 0, tab->extMaxScrollPx);
+            else if (ev.key == Key_Home)     tab->extScrollPx = 0;
+            else if (ev.key == Key_End)      tab->extScrollPx = tab->extMaxScrollPx;
         }
     }
 }
@@ -3653,7 +5888,7 @@ void Workbench::handleEditorKeyDown(EditorTab& tab, uint16_t key, uint8_t mods) 
 }
 
 void Workbench::onTextInput(const PlatformEvent& ev) {
-    if (ev.text.empty()) return;
+    if (ev.text.empty() || showTrustModal_) return;
     cursorBlinkOn_ = true;
 
     if (paletteMode_ != PaletteMode::Closed) {
@@ -3663,6 +5898,10 @@ void Workbench::onTextInput(const PlatformEvent& ev) {
     }
     if (focus_ == FocusTarget::Terminal) {
         if (auto* s = terminals_.activeSession()) s->sendText(ev.text);
+        return;
+    }
+    if (focus_ == FocusTarget::CliTui) {
+        if (auto* s = cliAgent_.tuiSession()) s->sendText(ev.text);
         return;
     }
     if (focus_ == FocusTarget::FindInput) {
@@ -3680,6 +5919,14 @@ void Workbench::onTextInput(const PlatformEvent& ev) {
     }
     if (focus_ == FocusTarget::SidebarReplaceInput) {
         globalReplaceQuery_ += ev.text;
+        return;
+    }
+    if (focus_ == FocusTarget::ExtensionsSearchInput) {
+        extSearchQuery_ += ev.text;
+        return;
+    }
+    if (focus_ == FocusTarget::GitCommitInput) {
+        gitCommitMsg_ += ev.text;
         return;
     }
     if (focus_ == FocusTarget::AgentInput) {
@@ -3740,13 +5987,28 @@ void Workbench::updateAutocomplete(EditorTab& tab) {
         showAutocomplete_ = false;
         return;
     }
-    acItems_ = SyntaxHighlighter::collectCompletions(*tab.doc, tab.langProfile.id, acPrefix_, 8);
+    acSnippets_ = extensions_.findSnippets(tab.langProfile.name, acPrefix_, 4);
+    acItems_.clear();
+    for (const auto& sn : acSnippets_) acItems_.push_back(sn.prefix);
+    auto wordComps = SyntaxHighlighter::collectCompletions(*tab.doc, tab.langProfile.id, acPrefix_, 8);
+    for (const auto& w : wordComps) {
+        if (acItems_.size() >= 10) break;
+        acItems_.push_back(w);
+    }
     acSelected_ = 0;
     showAutocomplete_ = !acItems_.empty();
 }
 
 void Workbench::acceptAutocomplete(EditorTab& tab) {
     if (!showAutocomplete_ || acSelected_ < 0 || acSelected_ >= static_cast<int>(acItems_.size())) return;
+    if (acSelected_ < static_cast<int>(acSnippets_.size())) {
+        // Expand installed VS Code extension snippet!
+        const ContributedSnippet& sn = acSnippets_[static_cast<size_t>(acSelected_)];
+        for (size_t i = 0; i < acPrefix_.size(); ++i) tab.doc->deleteBackward(false);
+        tab.doc->insertText(sn.body, false);
+        showAutocomplete_ = false;
+        return;
+    }
     std::string fullWord = acItems_[static_cast<size_t>(acSelected_)];
     if (fullWord.size() > acPrefix_.size()) {
         std::string suffix = fullWord.substr(acPrefix_.size());

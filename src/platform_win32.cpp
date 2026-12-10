@@ -1338,6 +1338,20 @@ bool Platform::createDirectories(const std::string& path) {
     return CreateDirectoryW(wp.c_str(), nullptr) != FALSE || GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
+bool Platform::removeDirectoryRecursive(const std::string& path) {
+    if (path.empty() || !fileExists(path)) return true;
+    if (!isDirectory(path)) {
+        return DeleteFileW(utf8ToWide(path).c_str()) != FALSE;
+    }
+    std::vector<DirEntry> entries;
+    if (listDirectory(path, entries)) {
+        for (const DirEntry& e : entries) {
+            removeDirectoryRecursive(joinPath(path, e.name));
+        }
+    }
+    return RemoveDirectoryW(utf8ToWide(path).c_str()) != FALSE;
+}
+
 uint64_t Platform::getFileSize(const std::string& path) {
     WIN32_FILE_ATTRIBUTE_DATA fad = {};
     if (!GetFileAttributesExW(utf8ToWide(path).c_str(), GetFileExInfoStandard, &fad)) return 0;
@@ -1352,6 +1366,53 @@ std::string Platform::getAppConfigDir() {
         return dir;
     }
     return ".";
+}
+
+std::string Platform::getUserHomeDir() {
+    wchar_t buf[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr, 0, buf))) {
+        return wideToUtf8(buf);
+    }
+    const char* up = std::getenv("USERPROFILE");
+    return up ? std::string(up) : ".";
+}
+
+std::string Platform::findExecutableInPath(const std::string& exeName) {
+    if (exeName.empty()) return "";
+    if (exeName.find('\\') != std::string::npos || exeName.find('/') != std::string::npos) {
+        return fileExists(exeName) && !isDirectory(exeName) ? exeName : "";
+    }
+
+    std::wstring wName = utf8ToWide(exeName);
+    const wchar_t* exts[4] = {L".exe", L".cmd", L".bat", nullptr};
+    wchar_t found[MAX_PATH * 2] = {};
+    for (int i = 0; i < 4; ++i) {
+        DWORD n = SearchPathW(nullptr, wName.c_str(), exts[i], MAX_PATH * 2, found, nullptr);
+        if (n > 0 && n < MAX_PATH * 2) {
+            return wideToUtf8(std::wstring(found, n));
+        }
+    }
+
+    // Also inspect common global npm / pip / cargo CLI bin directories even if not yet in PATH
+    std::vector<std::string> extraDirs;
+    wchar_t appData[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData))) {
+        extraDirs.push_back(joinPath(wideToUtf8(appData), "npm"));
+    }
+    std::string home = getUserHomeDir();
+    if (!home.empty() && home != ".") {
+        extraDirs.push_back(joinPath(joinPath(home, ".local"), "bin"));
+        extraDirs.push_back(joinPath(joinPath(home, ".cargo"), "bin"));
+        extraDirs.push_back(joinPath(joinPath(home, ".bun"), "bin"));
+    }
+    const char* extStrs[3] = {".exe", ".cmd", ".bat"};
+    for (const std::string& dir : extraDirs) {
+        for (const char* ext : extStrs) {
+            std::string cand = joinPath(dir, exeName + ext);
+            if (fileExists(cand) && !isDirectory(cand)) return cand;
+        }
+    }
+    return "";
 }
 
 std::string Platform::absolutePath(const std::string& path) {
@@ -1382,6 +1443,23 @@ std::string Platform::getExecutableDir() {
 }
 
 void Platform::openExternalUrl(const std::string& url) {
+    if (url.empty() || url.size() > 2048) return;
+    for (unsigned char c : url) {
+        if (c < 0x20 || c == 0x7F) return; // Reject control chars / CRLF
+    }
+    bool allowed = false;
+    if (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0) {
+        allowed = true;
+    } else if (url.rfind("\\\\", 0) != 0 && url.rfind("//", 0) != 0) {
+        // Allow opening existing local folders (e.g. Open Extension Folder) or local .html preview only
+        if (isDirectory(url)) {
+            allowed = true;
+        } else if (fileExists(url)) {
+            std::string ext = getExtensionLower(url);
+            if (ext == "html" || ext == "htm") allowed = true;
+        }
+    }
+    if (!allowed) return;
     std::wstring wurl = utf8ToWide(url);
     ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
@@ -1591,6 +1669,16 @@ bool Platform::httpsPostStream(
     }
 
     for (const auto& kv : headers) {
+        if (kv.first.find_first_of("\r\n:") != std::string::npos ||
+            kv.second.find_first_of("\r\n") != std::string::npos ||
+            kv.first.find('\0') != std::string::npos ||
+            kv.second.find('\0') != std::string::npos) {
+            fnClose(hRequest);
+            fnClose(hConnect);
+            fnClose(hSession);
+            outError = "Invalid HTTP header characters rejected.";
+            return false;
+        }
         std::wstring hdr = utf8ToWide(kv.first + ": " + kv.second + "\r\n");
         fnAddHdr(hRequest, hdr.c_str(), static_cast<DWORD>(hdr.size()), 0xA0000000u /* ADD | REPLACE */);
     }
@@ -1638,6 +1726,279 @@ bool Platform::httpsPostStream(
         return false;
     }
     return true;
+}
+
+bool Platform::httpsGetStream(
+    const std::string& url,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    const std::function<bool(const char* data, size_t len)>& onChunk,
+    std::string& outError
+) {
+    // Strictly enforce HTTPS on GET downloads (prevents MITM downgrade on OpenVSX / GitHub Releases)
+    bool isHttps = true;
+    std::string rest = url;
+    if (rest.rfind("https://", 0) == 0) {
+        isHttps = true;
+        rest = rest.substr(8);
+    } else {
+        outError = "Security Block: Only https:// URLs are permitted for downloads.";
+        return false;
+    }
+
+    size_t slash = rest.find('/');
+    std::string hostPort = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+    std::string urlPath  = (slash == std::string::npos) ? "/"  : rest.substr(slash);
+    std::string host = hostPort;
+    WORD port = isHttps ? 443 : 80;
+    size_t colon = hostPort.find(':');
+    if (colon != std::string::npos) {
+        host = hostPort.substr(0, colon);
+        int p = std::atoi(hostPort.substr(colon + 1).c_str());
+        if (p > 0 && p <= 65535) port = static_cast<WORD>(p);
+    }
+    if (host.empty()) {
+        outError = "Invalid host in URL.";
+        return false;
+    }
+
+    static HMODULE hWinHttp = LoadLibraryW(L"winhttp.dll");
+    if (!hWinHttp) {
+        outError = "Could not load system winhttp.dll.";
+        return false;
+    }
+
+    using HINET = void*;
+    using FnOpen       = HINET(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+    using FnConnect    = HINET(WINAPI*)(HINET, LPCWSTR, WORD, DWORD);
+    using FnOpenReq    = HINET(WINAPI*)(HINET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR*, DWORD);
+    using FnSetOpt     = BOOL(WINAPI*)(HINET, DWORD, LPVOID, DWORD);
+    using FnAddHdr     = BOOL(WINAPI*)(HINET, LPCWSTR, DWORD, DWORD);
+    using FnSend       = BOOL(WINAPI*)(HINET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
+    using FnRecv       = BOOL(WINAPI*)(HINET, LPVOID);
+    using FnQueryHdr   = BOOL(WINAPI*)(HINET, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
+    using FnDataAvail  = BOOL(WINAPI*)(HINET, LPDWORD);
+    using FnRead       = BOOL(WINAPI*)(HINET, LPVOID, DWORD, LPDWORD);
+    using FnClose      = BOOL(WINAPI*)(HINET);
+
+    static auto fnOpen      = loadDllProc<FnOpen>(hWinHttp, "WinHttpOpen");
+    static auto fnConnect   = loadDllProc<FnConnect>(hWinHttp, "WinHttpConnect");
+    static auto fnOpenReq   = loadDllProc<FnOpenReq>(hWinHttp, "WinHttpOpenRequest");
+    static auto fnSetOpt    = loadDllProc<FnSetOpt>(hWinHttp, "WinHttpSetOption");
+    static auto fnAddHdr    = loadDllProc<FnAddHdr>(hWinHttp, "WinHttpAddRequestHeaders");
+    static auto fnSend      = loadDllProc<FnSend>(hWinHttp, "WinHttpSendRequest");
+    static auto fnRecv      = loadDllProc<FnRecv>(hWinHttp, "WinHttpReceiveResponse");
+    static auto fnQueryHdr  = loadDllProc<FnQueryHdr>(hWinHttp, "WinHttpQueryHeaders");
+    static auto fnDataAvail = loadDllProc<FnDataAvail>(hWinHttp, "WinHttpQueryDataAvailable");
+    static auto fnRead      = loadDllProc<FnRead>(hWinHttp, "WinHttpReadData");
+    static auto fnClose     = loadDllProc<FnClose>(hWinHttp, "WinHttpCloseHandle");
+
+    if (!fnOpen || !fnConnect || !fnOpenReq || !fnAddHdr || !fnSend || !fnRecv || !fnQueryHdr || !fnDataAvail || !fnRead || !fnClose) {
+        outError = "Missing WinHTTP entry points.";
+        return false;
+    }
+
+    HINET hSession = fnOpen(L"TinyVS/1.0", 0, nullptr, nullptr, 0);
+    if (!hSession) {
+        outError = "Failed to open WinHTTP session.";
+        return false;
+    }
+
+    std::wstring wHost = utf8ToWide(host);
+    HINET hConnect = fnConnect(hSession, wHost.c_str(), port, 0);
+    if (!hConnect) {
+        fnClose(hSession);
+        outError = "Failed to connect to host: " + host;
+        return false;
+    }
+
+    std::wstring wPath = utf8ToWide(urlPath);
+    DWORD reqFlags = isHttps ? 0x00800000u : 0u;
+    HINET hRequest = fnOpenReq(hConnect, L"GET", wPath.c_str(), nullptr, nullptr, nullptr, reqFlags);
+    if (!hRequest) {
+        fnClose(hConnect);
+        fnClose(hSession);
+        outError = "Failed to create HTTP GET request.";
+        return false;
+    }
+
+    if (fnSetOpt) {
+        // WINHTTP_OPTION_REDIRECT_POLICY (88) = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP (1)
+        DWORD policy = 1u;
+        fnSetOpt(hRequest, 88u, &policy, sizeof(policy));
+    }
+
+    for (const auto& kv : headers) {
+        if (kv.first.find_first_of("\r\n:") != std::string::npos ||
+            kv.second.find_first_of("\r\n") != std::string::npos ||
+            kv.first.find('\0') != std::string::npos ||
+            kv.second.find('\0') != std::string::npos) {
+            fnClose(hRequest);
+            fnClose(hConnect);
+            fnClose(hSession);
+            outError = "Invalid HTTP header characters rejected.";
+            return false;
+        }
+        std::wstring hdr = utf8ToWide(kv.first + ": " + kv.second + "\r\n");
+        fnAddHdr(hRequest, hdr.c_str(), static_cast<DWORD>(hdr.size()), 0xA0000000u);
+    }
+
+    BOOL sent = fnSend(hRequest, nullptr, 0, nullptr, 0, 0, 0);
+    if (!sent || !fnRecv(hRequest, nullptr)) {
+        fnClose(hRequest);
+        fnClose(hConnect);
+        fnClose(hSession);
+        outError = "Network GET request failed (check internet connection).";
+        return false;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    fnQueryHdr(hRequest, 19u | 0x20000000u, nullptr, &statusCode, &statusSize, nullptr);
+
+    std::string errBody;
+    char buf[8192];
+    DWORD avail = 0;
+    while (fnDataAvail(hRequest, &avail) && avail > 0) {
+        DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
+        DWORD got = 0;
+        if (!fnRead(hRequest, buf, toRead, &got) || got == 0) break;
+        if (statusCode >= 400) {
+            if (errBody.size() < 400) errBody.append(buf, got);
+        } else {
+            if (!onChunk(buf, got)) break;
+        }
+    }
+
+    fnClose(hRequest);
+    fnClose(hConnect);
+    fnClose(hSession);
+
+    if (statusCode >= 400) {
+        outError = "HTTP " + std::to_string(statusCode) + ": " + errBody.substr(0, 300);
+        return false;
+    }
+    return true;
+}
+
+bool Platform::runProcessStream(
+    const std::string& commandLine,
+    const std::string& workingDir,
+    const std::string& stdinData,
+    const std::function<bool(const char* data, size_t len)>& onChunk,
+    int& outExitCode,
+    std::string& outError
+) {
+    outExitCode = -1;
+    if (commandLine.empty()) {
+        outError = "Empty command line.";
+        return false;
+    }
+
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hStdinRd = nullptr, hStdinWr = nullptr;
+    HANDLE hStdoutRd = nullptr, hStdoutWr = nullptr;
+    if (!CreatePipe(&hStdinRd, &hStdinWr, &sa, 0)) {
+        outError = "Failed to create stdin pipe.";
+        return false;
+    }
+    SetHandleInformation(hStdinWr, HANDLE_FLAG_INHERIT, 0);
+
+    if (!CreatePipe(&hStdoutRd, &hStdoutWr, &sa, 0)) {
+        CloseHandle(hStdinRd);
+        CloseHandle(hStdinWr);
+        outError = "Failed to create stdout pipe.";
+        return false;
+    }
+    SetHandleInformation(hStdoutRd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = hStdinRd;
+    si.hStdOutput = hStdoutWr;
+    si.hStdError = hStdoutWr;
+
+    PROCESS_INFORMATION pi = {};
+    std::wstring wCmd = utf8ToWide(commandLine);
+    std::vector<wchar_t> mutableCmd(wCmd.begin(), wCmd.end());
+    mutableCmd.push_back(L'\0');
+    std::wstring wCwd = utf8ToWide(workingDir);
+    const wchar_t* cwdPtr = wCwd.empty() ? nullptr : wCwd.c_str();
+
+    BOOL ok = CreateProcessW(
+        nullptr, mutableCmd.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, cwdPtr, &si, &pi
+    );
+    CloseHandle(hStdinRd);
+    CloseHandle(hStdoutWr);
+
+    if (!ok) {
+        CloseHandle(hStdinWr);
+        CloseHandle(hStdoutRd);
+        outError = "Failed to launch process (check CLI installation).";
+        return false;
+    }
+
+    if (!stdinData.empty()) {
+        size_t sent = 0;
+        while (sent < stdinData.size()) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(4096, stdinData.size() - sent));
+            DWORD written = 0;
+            if (!WriteFile(hStdinWr, stdinData.data() + sent, chunk, &written, nullptr) || written == 0) break;
+            sent += written;
+        }
+    }
+    CloseHandle(hStdinWr);
+
+    char buf[4096];
+    bool canceled = false;
+    while (true) {
+        DWORD avail = 0;
+        bool pipeAlive = (PeekNamedPipe(hStdoutRd, nullptr, 0, nullptr, &avail, nullptr) != FALSE);
+        if (pipeAlive && avail > 0) {
+            DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
+            DWORD got = 0;
+            if (ReadFile(hStdoutRd, buf, toRead, &got, nullptr) && got > 0) {
+                if (!onChunk(buf, got)) {
+                    canceled = true;
+                    break;
+                }
+            }
+            continue;
+        }
+        // Poll cancellation even while waiting for slow CLI startup
+        if (!onChunk("", 0)) {
+            canceled = true;
+            break;
+        }
+        if (!pipeAlive) break;
+        DWORD wr = WaitForSingleObject(pi.hProcess, 20);
+        if (wr == WAIT_OBJECT_0) {
+            // Drain any remaining buffered bytes after exit
+            while (PeekNamedPipe(hStdoutRd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
+                DWORD got = 0;
+                if (!ReadFile(hStdoutRd, buf, toRead, &got, nullptr) || got == 0) break;
+                if (!onChunk(buf, got)) { canceled = true; break; }
+            }
+            break;
+        }
+    }
+
+    if (canceled) {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    DWORD ec = 0;
+    if (GetExitCodeProcess(pi.hProcess, &ec)) outExitCode = static_cast<int>(ec);
+
+    CloseHandle(hStdoutRd);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return !canceled;
 }
 
 } // namespace tvs

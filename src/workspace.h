@@ -59,6 +59,23 @@ struct QuickOpenEntry {
     int score = 0;
 };
 
+struct GitChangeEntry {
+    std::string relPath;
+    std::string fullPath;
+    char statusChar = 'M'; // 'M', 'A', 'U', 'D', 'R'
+    bool staged = false;
+    GitFileState state = GitFileState::Clean;
+};
+
+struct GitSnapshot {
+    bool isRepo = false;
+    std::string branch;
+    std::vector<std::string> branches;
+    std::vector<GitChangeEntry> staged;
+    std::vector<GitChangeEntry> unstaged;
+    int totalChanges = 0;
+};
+
 class WorkspaceManager {
 public:
     explicit WorkspaceManager(Platform& platform);
@@ -80,11 +97,19 @@ public:
     bool createNewFile(const std::string& relOrFullPath);
     bool createNewFolder(const std::string& relOrFullPath);
 
-    // Lightweight Git status & branch reader (reads .git/HEAD directly; optional git status)
+    // Lightweight Git status & branch reader (reads .git/HEAD & refs directly + async git status)
     void refreshGitStatus();
-    const std::string& gitBranch() const { return gitBranch_; }
+    std::string gitBranch() const;
+    GitSnapshot gitSnapshot() const;
     GitFileState getGitFileState(const std::string& fullPath) const;
-    int modifiedCount() const { return gitModifiedCount_; }
+    int modifiedCount() const;
+    void gitStageFile(const std::string& relPath);
+    void gitUnstageFile(const std::string& relPath);
+    void gitStageAll();
+    void gitUnstageAll();
+    void gitCommit(const std::string& message);
+    void gitCheckoutBranch(const std::string& branchName);
+    std::string gitLastStatusMessage() const;
 
     // Fuzzy Quick Open (Ctrl+P)
     std::vector<QuickOpenEntry> queryQuickOpen(const std::string& query, size_t maxResults = 30);
@@ -110,6 +135,10 @@ private:
     void rebuildFlatList();
     void appendFlatRecursive(ExplorerNode& node);
     void ensureQuickOpenIndex();
+    void readDotGitInstant(const std::string& repoRoot, std::string& outBranch, std::vector<std::string>& outBranches, bool& outIsRepo) const;
+    void refreshGitStatusSync(const std::string& repoRoot);
+    void runGitActionAsync(const std::string& gitArgs, const std::string& successMsg);
+    static std::string normalizeGitPathKey(const std::string& path);
     static bool isSkippedHeavyDir(const std::string& dirName);
     static int fuzzyScore(const std::string& patternLower, const std::string& candidateLower);
 
@@ -118,9 +147,17 @@ private:
     ExplorerNode rootNode_;
     std::vector<FlatTreeItem> flatItems_;
 
+    mutable std::mutex gitMutex_;
+    bool gitIsRepo_ = false;
     std::string gitBranch_;
+    std::vector<std::string> gitBranches_;
+    std::vector<GitChangeEntry> gitStaged_;
+    std::vector<GitChangeEntry> gitUnstaged_;
     int gitModifiedCount_ = 0;
     std::unordered_map<std::string, GitFileState> gitStates_;
+    std::string gitLastMessage_;
+    std::atomic<bool> gitBusy_{false};
+    std::thread gitThread_;
 
     bool quickIndexReady_ = false;
     std::vector<std::string> indexedRelFiles_;

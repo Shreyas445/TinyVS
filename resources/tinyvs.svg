@@ -1,53 +1,77 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title description">
   <title id="title">Tiny VS</title>
-  <desc id="description">A cream-colored dog with floppy ears and a bright banana peel balanced on its head.</desc>
+  <desc id="description">A vintage retro CRT television with V-shaped rabbit-ear antennas, warm mahogany cabinet, silver trim bezel, glowing curved CRT screen, rotary dials, and speaker grille on a transparent background.</desc>
   <defs>
-    <linearGradient id="tile" x2="1" y2="1" gradientUnits="objectBoundingBox">
-      <stop stop-color="#49364f"/>
-      <stop offset="1" stop-color="#241d33"/>
+    <linearGradient id="cabinet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6b3025"/>
+      <stop offset="0.18" stop-color="#471f18"/>
+      <stop offset="0.85" stop-color="#2c120e"/>
+      <stop offset="1" stop-color="#1b0a08"/>
     </linearGradient>
-    <linearGradient id="fur" x1="0" x2=".3" y2="1">
-      <stop stop-color="#fff5df"/>
-      <stop offset=".65" stop-color="#f2dec9"/>
-      <stop offset="1" stop-color="#d4b9bd"/>
+    <linearGradient id="trim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c2bbb0"/>
+      <stop offset="0.5" stop-color="#968f85"/>
+      <stop offset="1" stop-color="#6d6760"/>
     </linearGradient>
-    <linearGradient id="peel" x1="0" x2=".7" y2="1">
-      <stop stop-color="#ffdc5e"/>
-      <stop offset=".55" stop-color="#ffce46"/>
-      <stop offset="1" stop-color="#f09a29"/>
+    <radialGradient id="crtScreen" cx="0.46" cy="0.44" r="0.68">
+      <stop offset="0" stop-color="#b4b0a5"/>
+      <stop offset="0.52" stop-color="#8a867c"/>
+      <stop offset="0.84" stop-color="#53504a"/>
+      <stop offset="1" stop-color="#252422"/>
+    </radialGradient>
+    <linearGradient id="antenna" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#d5d0c8"/>
+      <stop offset="0.5" stop-color="#8a857e"/>
+      <stop offset="1" stop-color="#3c3936"/>
     </linearGradient>
   </defs>
 
-  <rect x="5" y="5" width="246" height="246" rx="58" fill="url(#tile)"/>
-  <rect x="7" y="7" width="242" height="242" rx="56" fill="none" stroke="#6c4e65" stroke-width="3"/>
+  <!-- Rabbit-ear V antennas (background erased / transparent) -->
+  <line x1="145" y1="80" x2="105" y2="22" stroke="url(#antenna)" stroke-width="5.5" stroke-linecap="round"/>
+  <line x1="175" y1="80" x2="213" y2="16" stroke="url(#antenna)" stroke-width="5.5" stroke-linecap="round"/>
+  <circle cx="105" cy="22" r="4.5" fill="#d8d4cc" stroke="#4a4642" stroke-width="1.5"/>
+  <circle cx="213" cy="16" r="4.5" fill="#d8d4cc" stroke="#4a4642" stroke-width="1.5"/>
 
-  <!-- Floppy ears and the chest behind the face. -->
-  <path d="M 83 135 C 62 113 39 129 21 157 C 15 166 15 175 24 177 C 41 181 65 170 83 157 Z" fill="#d5aa9f"/>
-  <path d="M 171 135 C 193 113 218 133 235 157 C 241 166 240 175 231 178 C 212 181 191 170 171 158 Z" fill="#d5aa9f"/>
-  <path d="M 29 169 C 43 151 57 140 72 141 C 61 158 44 168 29 169 Z M 227 170 C 213 151 199 140 184 141 C 196 158 213 169 227 170 Z" fill="#a97581"/>
-  <path d="M 77 168 C 64 183 58 206 66 221 C 77 236 100 238 128 238 C 157 238 182 235 191 221 C 198 203 190 181 178 169 Z" fill="#caaea9"/>
-  <path d="M 86 173 C 76 191 75 212 82 220 C 92 230 110 233 128 233 C 150 233 165 229 173 220 C 180 212 176 190 169 173 Z" fill="#f0dac6"/>
+  <!-- Bottom cabinet feet -->
+  <rect x="34" y="229" width="28" height="12" rx="4" fill="#171413"/>
+  <rect x="194" y="229" width="28" height="12" rx="4" fill="#171413"/>
 
-  <!-- Rounded cream face with soft lavender shadows. -->
-  <path d="M 70 123 C 82 101 103 98 127 100 C 152 97 177 105 189 126 C 200 145 204 165 191 182 C 177 200 150 210 128 209 C 104 210 76 201 65 183 C 53 168 57 145 70 123 Z" fill="url(#fur)"/>
-  <path d="M 65 153 C 68 185 97 199 127 199 C 158 199 182 184 193 159 C 196 180 176 206 128 209 C 82 208 60 188 65 153 Z" fill="#d3b7bf"/>
-  <path d="M 77 127 C 92 107 109 108 127 109 C 150 105 168 113 180 127 C 163 120 147 122 131 119 C 110 116 94 119 77 127 Z" fill="#fffaf0"/>
-  <path d="M 88 126 Q 97 122 105 125 M 151 125 Q 160 122 168 126" fill="none" stroke="#d1b9c9" stroke-width="5" stroke-linecap="round"/>
-  <path d="M 82 145 Q 92 136 103 143 M 152 143 Q 163 136 174 145" fill="none" stroke="#4e3849" stroke-width="7" stroke-linecap="round"/>
-  <path d="M 91 171 C 91 158 112 145 127 149 C 146 146 166 158 166 172 C 164 186 145 191 128 185 C 112 192 93 185 91 171 Z" fill="#fff3e3"/>
-  <path d="M 110 183 Q 119 187 128 179 Q 137 187 146 182" fill="none" stroke="#634651" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M 128 170 V 179" stroke="#634651" stroke-width="5" stroke-linecap="round"/>
-  <path d="M 110 157 C 110 149 120 146 128 146 C 137 146 146 150 146 157 C 145 166 136 172 128 172 C 119 172 111 166 110 157 Z" fill="#513a46"/>
-  <path d="M 116 154 Q 128 146 140 154 Q 128 157 116 154 Z" fill="#9d6a65"/>
+  <!-- Outer retro walnut/mahogany TV body -->
+  <rect x="16" y="76" width="224" height="158" rx="18" fill="url(#cabinet)" stroke="#843e30" stroke-width="2"/>
+  <rect x="22" y="82" width="212" height="146" rx="13" fill="#131415"/>
 
-  <!-- Three pieces of peel curl outward from the green stem. -->
-  <path d="M 138 76 C 155 80 164 100 183 99 C 194 98 199 91 204 87 C 208 103 194 119 178 119 C 159 118 143 106 134 93 Z" fill="#cf7927"/>
-  <path d="M 145 79 C 158 84 170 101 183 100 C 194 98 199 91 204 87 C 204 99 191 110 180 111 C 165 112 153 100 145 79 Z" fill="#ffdb61"/>
-  <path d="M 119 62 C 119 83 106 98 88 102 C 74 105 64 96 57 86 C 52 102 66 119 83 120 C 103 121 123 110 134 92 Z" fill="#d4882b"/>
-  <path d="M 118 66 C 117 84 104 98 87 102 C 73 104 65 95 57 86 C 57 99 68 111 83 112 C 102 113 122 103 129 87 Z" fill="#ffdb61"/>
-  <path d="M 108 45 C 122 57 141 64 151 83 C 160 99 166 112 179 112 C 172 128 149 132 137 122 C 122 110 118 93 112 80 C 105 68 102 58 108 45 Z" fill="#cc7428"/>
-  <path d="M 108 43 C 122 55 141 64 152 83 C 161 99 167 111 179 112 C 167 123 151 125 141 116 C 126 106 122 91 115 77 C 108 64 104 54 108 43 Z" fill="url(#peel)"/>
-  <path d="M 116 58 C 124 72 130 94 146 107 C 154 114 162 115 168 114 C 158 120 147 118 139 109 C 128 98 123 78 116 58 Z" fill="#ffe992"/>
-  <path d="M 109 51 C 106 43 100 34 94 26 C 92 22 97 17 103 17 C 107 23 109 34 117 48 Z" fill="#79a153"/>
-  <path d="M 95 25 C 93 22 97 17 103 17 L 106 25 C 102 27 98 28 95 25 Z" fill="#c1ce69"/>
+  <!-- Metallic brushed silver bezel -->
+  <rect x="25" y="85" width="206" height="140" rx="11" fill="none" stroke="url(#trim)" stroke-width="4.5"/>
+  <line x1="178" y1="86" x2="178" y2="224" stroke="url(#trim)" stroke-width="3.5"/>
+
+  <!-- Curved CRT glass screen -->
+  <rect x="32" y="92" width="140" height="126" rx="18" fill="#0d0e0d"/>
+  <rect x="37" y="97" width="130" height="116" rx="16" fill="url(#crtScreen)" stroke="#2f2e2b" stroke-width="2"/>
+  <path d="M 52 106 Q 100 100 148 106 Q 100 112 52 106 Z" fill="#ffffff" opacity="0.16"/>
+
+  <!-- Right Control Panel -->
+  <rect x="181" y="89" width="46" height="132" rx="6" fill="#18191b"/>
+
+  <!-- Top channel rotary dial -->
+  <circle cx="204" cy="116" r="15" fill="#232426" stroke="#b3ada2" stroke-width="2.5"/>
+  <circle cx="204" cy="116" r="9.5" fill="#141516" stroke="#6d6962" stroke-width="1.5"/>
+  <line x1="199" y1="111" x2="210" y2="122" stroke="#c8c2b7" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Middle tuning rotary dial -->
+  <circle cx="204" cy="151" r="14" fill="#232426" stroke="#b3ada2" stroke-width="2.5"/>
+  <circle cx="204" cy="151" r="8.5" fill="#141516" stroke="#6d6962" stroke-width="1.5"/>
+  <line x1="204" y1="143" x2="204" y2="159" stroke="#c8c2b7" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Speaker grille slats -->
+  <g stroke="#3d3e42" stroke-width="2.2" stroke-linecap="round">
+    <line x1="186" y1="173" x2="222" y2="173"/>
+    <line x1="186" y1="178" x2="222" y2="178"/>
+    <line x1="186" y1="183" x2="222" y2="183"/>
+    <line x1="186" y1="188" x2="222" y2="188"/>
+    <line x1="186" y1="193" x2="222" y2="193"/>
+  </g>
+
+  <!-- Two small lower metallic knobs -->
+  <circle cx="194" cy="208" r="5" fill="#1f2022" stroke="#b8b2a7" stroke-width="2"/>
+  <circle cx="214" cy="208" r="5" fill="#1f2022" stroke="#b8b2a7" stroke-width="2"/>
 </svg>

@@ -52,6 +52,7 @@ public:
     // Conversations management
     int newConversation();
     int conversationCount() const { return static_cast<int>(threads_.size()); }
+    std::vector<std::pair<int, std::string>> nonEmptyConversations() const;
     int activeConversationIndex() const { return activeThread_; }
     void setActiveConversation(int idx);
     std::string conversationTitle(int idx) const;

@@ -21,6 +21,7 @@ public:
     void invalidateAll();
     void setUiScale(int percent);
     int toLayout(int pixel) const;
+    int toPixelLength(int layoutLen) const { return pixelLength(layoutLen); }
 
     int width() const { return toLayout(width_ - 1) + 1; }
     int height() const { return toLayout(height_ - 1) + 1; }

@@ -28,6 +28,8 @@ SRCS := src/main.cpp \
         src/workspace.cpp \
         src/terminal.cpp \
         src/agent.cpp \
+        src/cli_agent.cpp \
+        src/extensions.cpp \
         src/workbench.cpp
 
 .PHONY: all clean icon deb
@@ -43,7 +45,7 @@ $(WIN_RESOURCE): resources/tinyvs.rc resources/tinyvs.ico resources/tinyvs.manif
 	$(WINDRES) -I resources $< -O coff -o $@
 endif
 
-$(TARGET): $(SRCS) resources/tinyvs_logo.h $(WIN_RESOURCE)
+$(TARGET): $(SRCS) src/tv_logo_render.h $(WIN_RESOURCE)
 	@mkdir -p dist
 	$(CXX) $(CXXFLAGS) $(SRCS) $(WIN_RESOURCE) -o $(TARGET) $(LDFLAGS) $(LIBS)
 	@echo "[Tiny VS] Built $(TARGET)"

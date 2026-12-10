@@ -3,7 +3,9 @@
 // MIT License
 
 #include "agent.h"
+#include "cli_agent.h"
 #include "common.h"
+#include "extensions.h"
 #include "icons.h"
 #include "piecetree.h"
 #include "platform.h"
@@ -12,10 +14,13 @@
 #include "terminal.h"
 #include "workspace.h"
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace tvs {
@@ -23,7 +28,8 @@ namespace tvs {
 enum class TabContentMode : uint8_t {
     Code = 0,
     ImagePreview,
-    MarkdownPreview
+    MarkdownPreview,
+    ExtensionDetail
 };
 
 struct EditorTab {
@@ -45,6 +51,15 @@ struct EditorTab {
     // Image viewer state
     DecodedImage image;
     float imageZoom = 1.0f;
+
+    // Extension Detail view state (matches VS Code "Extension: <Name>" tab)
+    MarketplaceItem extItem;
+    int extSubTab = 0; // 0 = DETAILS (README), 1 = FEATURES, 2 = CHANGELOG
+    int extScrollPx = 0;
+    int extMaxScrollPx = 0;
+    Rect extInstallBtn, extApplyThemeBtn, extOpenFolderBtn, extRepoBtn, extLicenseBtn, extMarketBtn;
+    Rect extSubTabDetails, extSubTabFeatures, extSubTabChangelog;
+    std::vector<std::pair<Rect, std::string>> extThemeApplyHits;
 
     // Scroll & folding state
     struct View {
@@ -89,8 +104,11 @@ enum class FocusTarget : uint8_t {
     ReplaceInput,
     SidebarSearchInput,
     SidebarReplaceInput,
+    ExtensionsSearchInput,
+    GitCommitInput,
     PaletteInput,
-    AgentInput
+    AgentInput,
+    CliTui
 };
 
 enum class PaletteMode : uint8_t {
@@ -103,7 +121,8 @@ enum class PaletteMode : uint8_t {
     NewFilePrompt,
     NewFolderPrompt,
     ApiKeyPrompt,
-    ModelNamePrompt
+    ModelNamePrompt,
+    CustomCliPrompt
 };
 
 struct MenuEntry {
@@ -129,7 +148,7 @@ struct CommandItem {
 class Workbench {
 public:
     Workbench(Platform& platform, Renderer& renderer);
-    ~Workbench() = default;
+    ~Workbench();
 
     void initialize(const std::vector<std::string>& cliArgs);
     void handleEvent(const PlatformEvent& ev);
@@ -183,6 +202,10 @@ private:
     void renderCodeSurface(EditorPane& pane, const Rect& codeRect, EditorTab& tab, bool hasFocus);
     void renderImageSurface(const Rect& area, EditorTab& tab);
     void renderMarkdownSurface(const Rect& area, EditorTab& tab, int scrollLine);
+    void renderExtensionDetailSurface(const Rect& area, EditorTab& tab);
+    void openExtensionDetailTab(const MarketplaceItem& item);
+    void uninstallExtensionWithThemeReset(const std::string& extensionId, const std::string& displayLabel);
+    void checkForUpdatesAsync();
     Rect findOverlayRect(const Rect& area) const;
     void renderFindOverlay(const Rect& editorRect);
     void renderAutocompletePopup();
@@ -191,9 +214,12 @@ private:
     void renderTerminalCanvas(const Rect& area, TerminalSession* sess, bool activeFocus);
 
     void renderAgentSidebar();
+    void renderCliAgentBody(const Rect& area);
+    void sendAgentOrCliPrompt();
     void renderStatusBar();
     void renderOpenDropdownMenu();
     void renderCommandPalette();
+    void renderPublisherTrustModal();
     void renderTooltip();
     void hoverInfo(const Rect& area, std::string_view label, std::string_view shortcut = {});
     void dismissTooltip();
@@ -233,9 +259,12 @@ private:
     WorkspaceManager workspace_;
     TerminalManager terminals_;
     AgentPanel agent_;
+    CliAgentManager cliAgent_;
+    ExtensionManager extensions_;
 
     Theme theme_;
     int themeIndex_ = 0;
+    std::string activeThemeExtId_;
     int codeFontSize_ = DEFAULT_CODE_FONT_PX;
     int uiScalePercent_ = 100;
     bool autoSave_ = false;
@@ -303,6 +332,22 @@ private:
     bool globalUseRegex_ = false;
     int searchResultsScroll_ = 0;
 
+    // Source Control (Git) UI state
+    std::string gitCommitMsg_;
+    int scmScroll_ = 0;
+    int scmMaxScroll_ = 0;
+    bool scmBranchesExpanded_ = false;
+    Rect rScmRefreshBtn_, rScmCommitInput_, rScmCommitBtn_, rScmBranchHdr_, rScmStageAllBtn_, rScmUnstageAllBtn_;
+    struct ScmFileHit {
+        Rect row;
+        Rect actionBtn;
+        std::string relPath;
+        std::string fullPath;
+        bool staged = false;
+    };
+    std::vector<ScmFileHit> scmFileHits_;
+    std::vector<std::pair<Rect, std::string>> scmBranchHits_;
+
     // Command Palette / Quick Open / Prompts
     PaletteMode paletteMode_ = PaletteMode::Closed;
     std::string paletteInput_;
@@ -313,14 +358,52 @@ private:
     bool showAutocomplete_ = false;
     std::string acPrefix_;
     std::vector<std::string> acItems_;
+    std::vector<ContributedSnippet> acSnippets_;
     int acSelected_ = 0;
     Point acAnchorPx_{0, 0};
 
-    // AI Agent UI state
+    // Extensions Marketplace & Mandatory Publisher Trust Modal state
+    std::string extSearchQuery_;
+    int extViewTab_ = 0; // 0 = Marketplace, 1 = Installed, 2 = Themes
+    int extScroll_ = 0;
+    struct ExtCardHit {
+        Rect card;
+        Rect actionBtn;
+        Rect secondaryBtn;
+        std::string id;
+        std::string themeJsonPath;
+        int marketIdx = -1;
+        std::string ownerExtId{};
+    };
+    std::vector<ExtCardHit> extHits_;
+    Rect rExtSearchBox_, rExtVsixBtn_, rExtTabMarket_, rExtTabInst_, rExtTabThemes_;
+    bool showTrustModal_ = false;
+    bool wasExtInstalling_ = false;
+    MarketplaceItem pendingTrustItem_;
+    bool trustRememberPublisher_ = false;
+    Rect rTrustModalBox_, rTrustConfirmBtn_, rTrustCancelBtn_, rTrustRememberBox_, rTrustRepoBtn_;
+
+    // AI Agent & CLI Prettier UI state
     std::string agentInput_;
     bool showAgentHistory_ = false;
     bool showModelPopup_ = false;
     int agentScrollY_ = 0;
+    bool agentCliMode_ = false;        // false = API BYOK Chat, true = Coding Agent CLI Prettier
+    bool cliPrettyMode_ = true;        // true = Pretty Structured Cards, false = Live Interactive TUI
+    bool cliAttachActiveFile_ = true;  // Attach @ active file path to CLI prompts
+    bool showCliMorePopup_ = false;
+    int cliScrollY_ = 0;
+    int cliMaxScrollY_ = 0;
+    Rect rAgentModeApi_, rAgentModeCli_, rAgentPrettyBtn_, rAgentKeyBtn_, rAgentNewBtn_, rAgentCloseBtn_;
+    Rect rCliTabCodex_, rCliTabGemini_, rCliTabClaude_, rCliTabMore_;
+    Rect rCliAttachChip_, rCliAutoBtn_, rCliLoginBtn_, rCliCopyInstallBtn_, rCliRunInstallBtn_;
+    Rect rCliTuiArea_, rCliTuiFileBtn_, rCliTuiCtrlCBtn_, rCliTuiRestartBtn_, rCliTuiPrettyBtn_;
+    struct CliCodeActionHit {
+        Rect applyBtn;
+        Rect copyBtn;
+        std::string code;
+    };
+    std::vector<CliCodeActionHit> cliCodeHits_;
 
     // Menus & Two-step Chord Shortcut state (e.g. Ctrl+K -> Ctrl+O)
     std::vector<TopMenu> menus_;
@@ -349,6 +432,15 @@ private:
     uint64_t cachedRamBytes_ = 0;
     std::string statusToast_;
     bool quitRequested_ = false;
+
+    // On-demand GitHub Releases update checker (0% background CPU/RAM)
+    std::thread updateThread_;
+    std::mutex updateMutex_;
+    std::atomic<bool> updateChecking_{false};
+    std::atomic<bool> updateCancel_{false};
+    std::atomic<bool> hasUpdateResult_{false};
+    std::string pendingUpdateToast_;
+    std::string pendingUpdateUrl_;
 
     // Computed layout rectangles
     Rect rTitleBar_;

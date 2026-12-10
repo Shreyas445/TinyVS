@@ -1,5 +1,8 @@
 #include "agent.h"
 #include <fstream>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace tvs {
 
@@ -37,7 +40,12 @@ void AgentPanel::setProviderIndex(int idx) {
 
 void AgentPanel::setApiKey(const std::string& key) {
     if (providerIdx_ >= 0 && providerIdx_ < static_cast<int>(apiKeys_.size())) {
-        apiKeys_[static_cast<size_t>(providerIdx_)] = key;
+        std::string clean;
+        clean.reserve(key.size());
+        for (unsigned char c : key) {
+            if (c >= 0x20 && c != 0x7F) clean.push_back(static_cast<char>(c));
+        }
+        apiKeys_[static_cast<size_t>(providerIdx_)] = std::move(clean);
         saveConfig();
     }
 }
@@ -68,19 +76,49 @@ void AgentPanel::saveConfig() const {
     for (const std::string& k : apiKeys_) {
         out << k << "\n";
     }
+    out.close();
+#ifndef _WIN32
+    chmod(cfgPath.c_str(), 0600);
+#endif
 }
 
 int AgentPanel::newConversation() {
     cancelRequest();
     std::lock_guard<std::mutex> lk(mutex_);
+    // Reuse an existing empty conversation instead of piling up blank entries!
+    for (size_t i = 0; i < threads_.size(); ++i) {
+        if (threads_[i].messages.empty()) {
+            activeThread_ = static_cast<int>(i);
+            return activeThread_;
+        }
+    }
     threads_.insert(threads_.begin(), ConversationThread{"New Conversation", {}});
     activeThread_ = 0;
     return 0;
 }
 
+std::vector<std::pair<int, std::string>> AgentPanel::nonEmptyConversations() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    std::vector<std::pair<int, std::string>> out;
+    for (size_t i = 0; i < threads_.size(); ++i) {
+        if (!threads_[i].messages.empty()) {
+            out.push_back({static_cast<int>(i), threads_[i].title});
+        }
+    }
+    return out;
+}
+
 void AgentPanel::setActiveConversation(int idx) {
     std::lock_guard<std::mutex> lk(mutex_);
-    if (idx >= 0 && idx < static_cast<int>(threads_.size())) activeThread_ = idx;
+    if (idx < 0 || idx >= static_cast<int>(threads_.size())) return;
+    activeThread_ = idx;
+    // Prune any unused empty conversations that are not currently active
+    for (int i = static_cast<int>(threads_.size()) - 1; i >= 0; --i) {
+        if (i != activeThread_ && threads_[static_cast<size_t>(i)].messages.empty()) {
+            threads_.erase(threads_.begin() + i);
+            if (i < activeThread_) --activeThread_;
+        }
+    }
 }
 
 std::string AgentPanel::conversationTitle(int idx) const {
@@ -253,7 +291,7 @@ void AgentPanel::sendPrompt(
                 }
                 if (!deltaBatch.empty()) {
                     std::lock_guard<std::mutex> lk(mutex_);
-                    if (targetThread < static_cast<int>(threads_.size()) &&
+                    if (targetThread >= 0 && targetThread < static_cast<int>(threads_.size()) &&
                         !threads_[static_cast<size_t>(targetThread)].messages.empty()) {
                         auto& msg = threads_[static_cast<size_t>(targetThread)].messages.back();
                         msg.content += deltaBatch;
@@ -271,15 +309,18 @@ void AgentPanel::sendPrompt(
             parseSseDeltaContent(lineResidual, deltaBatch);
             if (!deltaBatch.empty()) {
                 std::lock_guard<std::mutex> lk(mutex_);
-                auto& msg = threads_[static_cast<size_t>(targetThread)].messages.back();
-                msg.content += deltaBatch;
-                msg.proposedCode = extractFirstCodeBlock(msg.content);
+                if (targetThread >= 0 && targetThread < static_cast<int>(threads_.size()) &&
+                    !threads_[static_cast<size_t>(targetThread)].messages.empty()) {
+                    auto& msg = threads_[static_cast<size_t>(targetThread)].messages.back();
+                    msg.content += deltaBatch;
+                    msg.proposedCode = extractFirstCodeBlock(msg.content);
+                }
             }
         }
 
         if (!ok) {
             std::lock_guard<std::mutex> lk(mutex_);
-            if (targetThread < static_cast<int>(threads_.size()) &&
+            if (targetThread >= 0 && targetThread < static_cast<int>(threads_.size()) &&
                 !threads_[static_cast<size_t>(targetThread)].messages.empty()) {
                 threads_[static_cast<size_t>(targetThread)].messages.back().content = "[API Error] " + errMsg;
             }

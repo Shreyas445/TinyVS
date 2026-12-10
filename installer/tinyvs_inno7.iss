@@ -6,7 +6,7 @@
 
 #define MyAppName      "Tiny VS"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.2.0"
 #endif
 #define MyAppPublisher "Tiny VS Open Source Contributors"
 #define MyAppURL       "https://github.com/Shreyas445/TinyVS"
@@ -21,15 +21,20 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
-AppSupportURL={#MyAppURL}
-AppUpdatesURL={#MyAppURL}
+AppSupportURL={#MyAppURL}/issues
+AppUpdatesURL={#MyAppURL}/releases
+VersionInfoVersion=1.2.0.0
+VersionInfoProductName={#MyAppName}
+VersionInfoProductVersion={#MyAppVersion}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 UsePreviousAppDir=yes
+UsePreviousGroup=yes
 UsePreviousPrivileges=yes
 UsePreviousTasks=yes
 DisableDirPage=auto
 DisableProgramGroupPage=yes
+DirExistsWarning=no
 UninstallLogMode=append
 LicenseFile=..\LICENSE
 OutputDir=Output
@@ -38,9 +43,10 @@ SetupIconFile=..\resources\tinyvs.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 SetupMutex=TinyVS.Setup.{#MyAppGuid}
+AppMutex=TinyVS_SingleInstance_Mutex_v1
 CloseApplications=yes
 CloseApplicationsFilter={#MyAppExeName}
-RestartApplications=no
+RestartApplications=yes
 
 ; Inno Setup 7 modern architecture & dark-mode dynamic wizard directives
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -196,5 +202,40 @@ begin
       CurrentPath := CurrentPath + AppDir;
       RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', CurrentPath);
     end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  CurrentPath, NewPath, Entry, AppDir: string;
+  Separator: Integer;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    AppDir := ExpandConstant('{app}');
+    if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', CurrentPath) then
+      Exit;
+    NewPath := '';
+    while CurrentPath <> '' do
+    begin
+      Separator := Pos(';', CurrentPath);
+      if Separator > 0 then
+      begin
+        Entry := Copy(CurrentPath, 1, Separator - 1);
+        Delete(CurrentPath, 1, Separator);
+      end
+      else
+      begin
+        Entry := CurrentPath;
+        CurrentPath := '';
+      end;
+      if (Trim(Entry) <> '') and not SameDirectory(RemoveQuotes(Trim(Entry)), AppDir) then
+      begin
+        if NewPath <> '' then
+          NewPath := NewPath + ';';
+        NewPath := NewPath + Entry;
+      end;
+    end;
+    RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath);
   end;
 end;

@@ -4,8 +4,8 @@
 1 24   "tinyvs.manifest"
 
 1 VERSIONINFO
-FILEVERSION     1,0,0,0
-PRODUCTVERSION  1,0,0,0
+FILEVERSION     1,2,0,0
+PRODUCTVERSION  1,2,0,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Tiny VS Open Source Project\0"
             VALUE "FileDescription",  "Tiny VS - Ultra-Lightweight Code Editor\0"
-            VALUE "FileVersion",      "1.0.0.0\0"
+            VALUE "FileVersion",      "1.2.0.0\0"
             VALUE "InternalName",     "tinyvs\0"
             VALUE "LegalCopyright",   "MIT License - Copyright (c) 2026 Tiny VS Contributors\0"
             VALUE "OriginalFilename", "tinyvs.exe\0"
             VALUE "ProductName",      "Tiny VS\0"
-            VALUE "ProductVersion",   "1.0.0.0\0"
+            VALUE "ProductVersion",   "1.2.0.0\0"
         END
     END
     BLOCK "VarFileInfo"

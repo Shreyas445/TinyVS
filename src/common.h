@@ -16,6 +16,8 @@
 
 namespace tvs {
 
+inline constexpr const char* TINYVS_VERSION = "1.2.0";
+
 struct Color {
     uint8_t r = 0, g = 0, b = 0, a = 255;
 

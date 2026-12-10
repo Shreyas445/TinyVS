@@ -107,9 +107,10 @@ static bool matchAtomsHere(
     const std::vector<ReAtom>& atoms, size_t ai,
     const std::string& hay, size_t hi,
     bool icase, bool anchorEnd,
-    size_t& outEnd, int depth = 0
+    size_t& outEnd, int& stepsLeft, int depth = 0
 ) {
-    if (depth > 512) return false;
+    if (depth > 256 || stepsLeft <= 0) return false;
+    --stepsLeft;
     if (ai == atoms.size()) {
         if (anchorEnd) {
             if (hi < hay.size() && hay[hi] != '\n' && hay[hi] != '\r') return false;
@@ -121,18 +122,18 @@ static bool matchAtomsHere(
     const ReAtom& a = atoms[ai];
     if (a.quant == 0) {
         if (hi < hay.size() && atomMatches(a, hay[hi], icase)) {
-            return matchAtomsHere(atoms, ai + 1, hay, hi + 1, icase, anchorEnd, outEnd, depth + 1);
+            return matchAtomsHere(atoms, ai + 1, hay, hi + 1, icase, anchorEnd, outEnd, stepsLeft, depth + 1);
         }
         return false;
     }
     if (a.quant == '?') {
         if (hi < hay.size() && atomMatches(a, hay[hi], icase)) {
-            if (matchAtomsHere(atoms, ai + 1, hay, hi + 1, icase, anchorEnd, outEnd, depth + 1)) return true;
+            if (matchAtomsHere(atoms, ai + 1, hay, hi + 1, icase, anchorEnd, outEnd, stepsLeft, depth + 1)) return true;
         }
-        return matchAtomsHere(atoms, ai + 1, hay, hi, icase, anchorEnd, outEnd, depth + 1);
+        return matchAtomsHere(atoms, ai + 1, hay, hi, icase, anchorEnd, outEnd, stepsLeft, depth + 1);
     }
 
-    // '*' or '+' greedy bounded within current line
+    // '*' or '+' greedy bounded within current line (ReDoS-proof via stepsLeft budget)
     size_t minCount = (a.quant == '+') ? 1 : 0;
     size_t maxPos = hi;
     while (maxPos < hay.size() && maxPos - hi < 1024 && atomMatches(a, hay[maxPos], icase)) {
@@ -141,7 +142,8 @@ static bool matchAtomsHere(
     if (maxPos - hi < minCount) return false;
 
     for (size_t cur = maxPos; ; --cur) {
-        if (matchAtomsHere(atoms, ai + 1, hay, cur, icase, anchorEnd, outEnd, depth + 1)) return true;
+        if (stepsLeft <= 0) return false;
+        if (matchAtomsHere(atoms, ai + 1, hay, cur, icase, anchorEnd, outEnd, stepsLeft, depth + 1)) return true;
         if (cur == hi + minCount) break;
     }
     return false;
@@ -1605,7 +1607,8 @@ std::vector<SearchMatch> PieceTreeDocument::findMatches(
                 continue;
             }
             size_t matchEnd = i;
-            if (matchAtomsHere(atoms, 0, hay, i, icase, anchorEnd, matchEnd) && matchEnd > i) {
+            int stepsLeft = 20000;
+            if (matchAtomsHere(atoms, 0, hay, i, icase, anchorEnd, matchEnd, stepsLeft) && matchEnd > i) {
                 out.push_back(SearchMatch{i, matchEnd, offsetToPos(i).line});
                 i = matchEnd;
             } else {

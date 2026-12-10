@@ -32,7 +32,7 @@ void Renderer::refreshEditorFont() {
 }
 
 void Renderer::resize(int width, int height) {
-    if (width <= 0 || height <= 0) return;
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return;
     if (width == width_ && height == height_) return;
     width_ = width;
     height_ = height;

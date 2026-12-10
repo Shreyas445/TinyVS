@@ -78,6 +78,11 @@ int runTinyVS(const std::vector<std::string>& args) {
 
 #ifdef _WIN32
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    // Named mutex lets the Inno Setup installer detect running Tiny VS instances
+    // and perform clean in-place upgrades (CloseApplications / RestartApplications)
+    // while still allowing multiple Tiny VS windows if desired.
+    HANDLE hAppMutex = CreateMutexW(nullptr, FALSE, L"TinyVS_SingleInstance_Mutex_v1");
+
     std::vector<std::string> args;
     int argc = 0;
     LPWSTR* argvW = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -95,7 +100,9 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         }
         LocalFree(argvW);
     }
-    return runTinyVS(args);
+    int rc = runTinyVS(args);
+    if (hAppMutex) CloseHandle(hAppMutex);
+    return rc;
 }
 #else
 int main(int argc, char** argv) {

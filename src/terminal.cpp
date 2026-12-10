@@ -470,6 +470,12 @@ TerminalSession* TerminalManager::sessionAt(int idx) {
 
 void TerminalManager::runActiveFile(const std::string& filePath, const std::string& workspaceRoot) {
     if (filePath.empty()) return;
+    for (unsigned char c : filePath) {
+        if (c < 0x20 || c == 0x7F) {
+            appendOutputLog("[Security] Rejected file path containing control characters.");
+            return;
+        }
+    }
     std::string ext = getExtensionLower(filePath);
     if (ext == "html" || ext == "htm") {
         Platform::openExternalUrl(filePath);
@@ -483,27 +489,49 @@ void TerminalManager::runActiveFile(const std::string& filePath, const std::stri
     TerminalSession* s = activeSession();
     if (!s) return;
 
+    auto safeSingleQuote = [](const std::string& p) -> std::string {
+        std::string q = "'";
+        for (char c : p) {
+#ifdef _WIN32
+            if (c == '\'') q += "''"; // PowerShell single-quote literal escaping (no $() or backtick expansion!)
+            else q.push_back(c);
+#else
+            if (c == '\'') q += "'\\''"; // POSIX single-quote literal escaping
+            else q.push_back(c);
+#endif
+        }
+        q.push_back('\'');
+        return q;
+    };
+
     diagnostics_.clear();
+    std::string qp = safeSingleQuote(filePath);
     std::string runCmd;
     if (ext == "py") {
-        runCmd = "python \"" + filePath + "\"\r";
+        runCmd = "python " + qp + "\r";
     } else if (ext == "js" || ext == "mjs") {
-        runCmd = "node \"" + filePath + "\"\r";
+        runCmd = "node " + qp + "\r";
     } else if (ext == "ts") {
-        runCmd = "npx tsx \"" + filePath + "\"\r";
+        runCmd = "npx tsx " + qp + "\r";
     } else if (ext == "cpp" || ext == "cc" || ext == "c") {
         std::string outBin = getParentPath(filePath) +
 #ifdef _WIN32
             "\\a_run.exe";
-        runCmd = "g++ -std=c++17 -O2 \"" + filePath + "\" -o \"" + outBin + "\"; if ($?) { & \"" + outBin + "\" }\r";
+        std::string qb = safeSingleQuote(outBin);
+        runCmd = "g++ -std=c++17 -O2 " + qp + " -o " + qb + "; if ($?) { & " + qb + " }\r";
 #else
             "/a_run";
-        runCmd = "g++ -std=c++17 -O2 \"" + filePath + "\" -o \"" + outBin + "\" && \"" + outBin + "\"\r";
+        std::string qb = safeSingleQuote(outBin);
+        runCmd = "g++ -std=c++17 -O2 " + qp + " -o " + qb + " && " + qb + "\r";
 #endif
     } else if (ext == "bat" || ext == "cmd" || ext == "ps1" || ext == "sh") {
-        runCmd = "\"" + filePath + "\"\r";
+#ifdef _WIN32
+        runCmd = "& " + qp + "\r";
+#else
+        runCmd = qp + "\r";
+#endif
     } else if (ext == "go") {
-        runCmd = "go run \"" + filePath + "\"\r";
+        runCmd = "go run " + qp + "\r";
     } else if (ext == "rs") {
         runCmd = "cargo run\r";
     } else {
